@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Monitor your Paperclip-run fan media company, request videos, and review publishing exceptions.">
+  <title>FanSignal Media</title>
+  <link rel="stylesheet" href="/static/studio.css">
+  <script src="/static/studio.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="wordmark" href="#studio"><span class="logo" aria-hidden="true">◈</span><span id="company-name">FanSignal Media</span></a>
+    <nav aria-label="Workspace">
+      <a href="#studio" data-nav="studio" class="active"><span aria-hidden="true">◫</span> Company</a>
+      <a href="#markets" data-nav="markets"><span aria-hidden="true">◎</span> Market research</a>
+      <a href="#approvals" data-nav="approvals"><span aria-hidden="true">◇</span> Approvals <small id="nav-approvals" hidden></small></a>
+      <a href="#library" data-nav="library"><span aria-hidden="true">▤</span> Post library</a>
+      <a href="#analytics" data-nav="analytics"><span aria-hidden="true">▥</span> Analytics</a>
+      <a href="#connections" data-nav="connections"><span aria-hidden="true">⋈</span> Connections</a>
+    </nav>
+    <div class="sidebar-footer"><span class="status-dot"></span><div>Company operations<small id="worker-indicator">Connecting…</small></div></div>
+  </aside>
+
+  <main>
+    <header class="topbar">
+      <span id="location">Workspace / Company</span>
+      <button class="secondary" id="pause" type="button" disabled>Pause automation</button>
+    </header>
+
+    <div class="page">
+      <p class="notice" id="notice" role="status" hidden></p>
+      <section data-page="studio">
+        <div class="hero">
+          <div class="hero-art" aria-hidden="true"><div class="ring"></div><div class="ring"></div><div class="ring"></div><div class="ring"></div><div class="ring"></div><span class="orbit-dot"></span><span class="orbit-dot"></span></div>
+          <div class="hero-copy">
+            <h1>Company dashboard</h1>
+            <p>Track what your agents are researching, producing, and publishing.</p>
+            <div class="market-tags" id="hero-markets"></div>
+          </div>
+          <div class="hero-state"><span class="chip" id="company-engine">Connecting</span><a id="paperclip-board" class="quiet" target="_blank" rel="noopener" hidden>Open Paperclip</a></div>
+        </div>
+        <div class="stats company-stats" id="company-stats"></div>
+        <div class="workbench">
+          <section class="panel compose">
+            <div class="panel-head"><div><h2>Give the agents a brief</h2><p>Request a Reel, Short, or image post.</p></div></div>
+            <form id="campaign">
+              <label>Your prompt<textarea name="prompt" rows="4" maxlength="1800" required placeholder="Make a Reel about Michael Jackson’s Thriller release. Open with a quiz for a UK audience."></textarea></label>
+              <div class="form-row">
+                <label>Format<select name="format"><option value="vertical">Short / Reel</option><option value="post">Instagram image post</option></select></label>
+                <label>Target market<select name="region" id="prompt-market"><option value="auto">Let the agents choose</option></select></label>
+              </div>
+              <details class="outline"><summary>Source options</summary>
+                <label class="source-field">Source URLs<textarea name="sources" rows="2" placeholder="One URL per line"></textarea></label>
+              </details>
+              <div class="form-footer"><button class="primary" type="submit">Send to agents</button><small>Drafts from your briefs go to Approvals.</small></div>
+            </form>
+          </section>
+          <section class="panel compose">
+            <div class="panel-head"><div><h2>Scheduled programming</h2><p>Agents research and publish verified stories automatically.</p></div></div>
+            <form id="company-controls">
+              <div class="checks"><label><input type="checkbox" name="daily"> Run every two hours</label></div>
+              <div class="form-row">
+                <label>Coverage<select name="beat" id="daily-beat"><option value="auto">Choose by market signals</option></select></label>
+                <label>Scheduled format<select name="format"><option value="vertical">Short / Reel</option><option value="post">Instagram image post</option></select></label>
+              </div>
+              <div class="form-footer"><button class="secondary" type="submit">Save settings</button><button class="quiet" type="button" id="run-edition">Draft an edition for review</button></div>
+            </form>
+          </section>
+        </div>
+        <div class="workbench operations">
+          <section class="panel recent"><div class="panel-head"><h2>Campaigns</h2></div><div id="campaigns"></div></section>
+          <section class="panel recent"><div class="panel-head"><h2>Agent activity</h2></div><div id="agent-activity"></div></section>
+        </div>
+      </section>
+
+      <section data-page="markets" hidden>
+        <div class="page-head"><h1>Market research</h1><p>Compare sampled short-video topics across the five target markets.</p></div>
+        <section class="panel compose">
+          <div class="panel-head"><div><h2>Audience signals</h2><p id="research-date"></p></div><label>Market<select id="research-market"></select></label></div>
+          <div id="research"></div>
+        </section>
+      </section>
+
+      <section data-page="approvals" hidden>
+        <div class="page-head"><h1>Approval inbox</h1><p>Review exceptions before the distribution agent publishes them.</p></div>
+        <section class="panel compose" id="approval-items"></section>
+      </section>
+
+      <section data-page="review" hidden>
+        <div class="page-head"><a class="quiet" href="#library">Back to library</a><h1>Post details</h1></div>
+        <section class="panel preview-panel">
+          <div class="panel-head"><h2>Media and publication</h2><span class="chip" id="preview-state">No draft</span></div>
+          <div id="preview"></div>
+        </section>
+      </section>
+
+      <section data-page="library" hidden>
+        <div class="page-head"><h1>Post library</h1><p>Every draft, scheduled delivery, and published post.</p></div>
+        <section class="panel recent"><div class="panel-head"><h2>All content</h2><label>Status<select id="library-filter"><option value="all">All content</option><option value="published">Published</option><option value="scheduled">Scheduled</option><option value="review">Needs approval</option></select></label></div><div id="library"></div></section>
+      </section>
+
+      <section data-page="analytics" hidden>
+        <div class="page-head"><h1>Channel analytics</h1><p>Review metrics for posts published through the studio.</p></div>
+        <div id="totals" class="stats"></div>
+        <section class="panel recent"><div class="panel-head"><h2>Published content</h2><button class="secondary" id="refresh-metrics" type="button">Refresh metrics</button></div><p id="refresh-result" class="muted" role="status"></p><div id="metrics"></div></section>
+      </section>
+
+      <section data-page="connections" hidden>
+        <div class="page-head"><h1>Connections</h1><p>See which providers are configured for this workspace.</p></div>
+        <div id="connections"></div>
+      </section>
+
+      <section data-page="business" hidden>
+        <div class="page-head"><h1>Revenue planner</h1><p>Estimate monthly revenue and operating costs in rupees.</p></div>
+        <div class="workbench">
+          <section class="panel compose"><h2>Monthly assumptions</h2><form id="revenue">
+            <div class="form-row"><label>Agency clients<input name="clients" type="number" min="0" max="1000000" value="4"></label><label>Fee per client (₹)<input name="clientFee" type="number" min="0" max="10000000" value="5999"></label></div>
+            <div class="form-row"><label>Paid subscribers<input name="subscribers" type="number" min="0" max="1000000" value="10"></label><label>Subscription (₹)<input name="fee" type="number" min="0" max="10000000" value="499"></label></div>
+            <div class="form-row"><label>Ads and affiliates (₹)<input name="ads" type="number" min="0" max="10000000" value="1000"></label><label>Operating costs (₹)<input name="cost" type="number" min="0" max="10000000" value="2000"></label></div>
+          </form></section>
+          <section class="panel compose projection"><h2>Monthly projection</h2><dl id="projection"></dl><p class="muted">Illustrative estimates before labour and taxes.</p></section>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

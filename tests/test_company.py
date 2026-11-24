@@ -1,0 +1,103 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from studio import company, creation, main, store
+from studio.research import evidence_library
+
+
+APPROVAL = {"facts": True, "original": True, "rights": True}
+
+
+class CompanyTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        self.enterContext(patch.object(store, "DATA", root))
+        for module in (store, main, creation, company):
+            self.enterContext(patch.object(module, "MEDIA", root / "media"))
+        self.enterContext(patch.dict(os.environ, {"COMPANY_DAILY": "0", "ENABLE_PUBLISHING": "0"}))
+        self.config = {"id": "test-company", "url": "http://localhost:3100", "secret": "w" * 40,
+                       "agents": {stage: f"agent-{stage}" for stage in company.STAGES}}
+        self.enterContext(patch.object(company.paperclip, "configuration", return_value=self.config))
+        self.enterContext(patch.object(company.paperclip, "prepare_issue",
+                                       side_effect=lambda _config, job: ("issue-" + job["id"], "FAN-1")))
+        self.enterContext(patch.object(company.paperclip, "finish"))
+        self.enterContext(patch.object(company, "work"))
+        self.enterContext(patch.object(company, "gather", return_value=(evidence_library(), [], [])))
+        self.enterContext(patch.object(company, "ai_json", return_value=None))
+        self.assignment = self.enterContext(patch.object(company.paperclip, "assign", side_effect=self.wake))
+        self.client = self.enterContext(TestClient(main.app))
+
+    def wake(self, config, job):
+        stage = job["stage"]
+        payload = {"agentId": config["agents"][stage], "runId": f"{job['id']}-{stage}-{job['attempts']}",
+                   "context": {"taskId": job["issue_id"]}}
+        self.assertEqual(self.client.post(f"/api/company/agents/{stage}", json=payload).status_code, 401)
+        auth = {"Authorization": "Bearer " + config["secret"]}
+        result = self.client.post(f"/api/company/agents/{stage}", json=payload, headers=auth)
+        self.assertEqual(result.json(), {"accepted": True})
+        self.assertEqual(self.client.post(f"/api/company/agents/{stage}", json=payload,
+                                         headers=auth).json(), {"accepted": False})
+
+    def advance(self, identity, state):
+        for _ in range(20):
+            company.tick(self.config)
+            status = self.client.get("/api/studio").json()
+            row = next(row for row in status["company"]["campaigns"] if row["id"] == identity)
+            if row["state"] == state:
+                return row
+        self.fail(f"Campaign did not reach {state}: {row}")
+
+    def test_paperclip_pipeline_autopilot_and_france(self):
+        with store.db() as conn:
+            identity = company.insert_campaign(
+                conn, company.Campaign(format="post", region="FR", beat="k-pop"),
+                "2026-01-01T00:00:00+00:00")
+        job = self.advance(identity, "waiting_connection")
+        self.assertEqual(job["issue_label"], "FAN-1")
+        draft = self.client.get(f"/api/content/{job['content_id']}").json()
+        self.assertEqual(draft["state"], "approved")
+        self.assertIn("Page de fans non officielle", draft["draft"]["caption"])
+        self.assertEqual(self.client.get(draft["asset"]).status_code, 200)
+        roles = [call.args[1]["stage"] for call in self.assignment.call_args_list]
+        self.assertEqual(roles, list(company.STAGES)[:6])
+
+    def test_manual_review_resumes_distribution(self):
+        response = self.client.post("/api/company/campaigns", json={
+            "format": "post", "prompt": "Make a Reel about Michael Jackson Thriller", "review": False,
+        })
+        identity = response.json()["id"]
+        job = self.advance(identity, "waiting_approval")
+        path = f"/api/content/{job['content_id']}"
+        draft = self.client.get(path).json()
+        self.assertEqual(draft["deliveries"], [])
+        self.assertEqual(self.assignment.call_args_list[-1].args[1]["stage"], "editorial")
+        self.assertEqual(self.client.post(path + "/approve", json=APPROVAL).json()["state"], "approved")
+        with patch.dict(os.environ, {"ENABLE_PUBLISHING": "1"}), \
+                patch.object(company, "connection_ready", return_value=True), \
+                patch.object(main, "deliver", return_value="remote-test"):
+            scheduled = self.advance(identity, "waiting_delivery")
+            self.assertEqual(scheduled["stage"], "publishing")
+            deliveries = self.client.get(path).json()["deliveries"]
+            self.assertEqual([row["platform"] for row in deliveries], ["instagram"])
+
+    def test_scheduled_editions_are_idempotent_per_two_hour_slot(self):
+        controls = self.client.put("/api/company/controls", json={"daily": True, "mode": "autopilot"})
+        self.assertTrue(controls.json()["daily"])
+        for when in ("2026-01-01T00:15:00+00:00", "2026-01-01T01:59:59+00:00",
+                     "2026-01-01T02:00:00+00:00"):
+            with patch.object(company, "timestamp", return_value=when):
+                company.tick(self.config)
+        state = self.client.get("/api/studio").json()
+        slots = {row["daily_key"] for row in state["company"]["campaigns"]}
+        self.assertEqual(slots, {"2026-01-01T00:00:00+00:00", "2026-01-01T02:00:00+00:00"})
+
+
+if __name__ == "__main__":
+    unittest.main()

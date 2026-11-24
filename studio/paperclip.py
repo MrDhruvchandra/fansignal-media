@@ -1,0 +1,134 @@
+import json
+import secrets
+from urllib.parse import urlparse
+
+import httpx
+
+from .config import DATA, PORT, setting
+
+
+STAGES = {
+    "research": ("Audience Researcher", "researcher", "Gather regional demand and source references."),
+    "strategy": ("Programming Strategist", "pm", "Assign a market, topic, and original editorial angle."),
+    "writer": ("Script Agent", "researcher", "Write reels and Shorts around documented source material."),
+    "production": ("Executive Producer", "ceo", "Render branded video, narration, and image posts."),
+    "editorial": ("Standards Editor", "qa", "Check sources and rights, and route exceptions to the dashboard."),
+    "publishing": ("Distribution Agent", "general", "Schedule approved output to YouTube and Instagram."),
+    "analytics": ("Audience Analyst", "researcher", "Refresh views and use performance in future programming."),
+}
+
+
+class PaperclipError(Exception):
+    pass
+
+
+def base_url():
+    return setting("PAPERCLIP_URL", "http://127.0.0.1:3100").rstrip("/")
+
+
+def configuration():
+    path = DATA / "paperclip-company.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if len(value.get("secret", "")) >= 32 and all(stage in value["agents"] for stage in STAGES):
+            return value
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def request(method, path, **kwargs):
+    token = setting("PAPERCLIP_BOARD_TOKEN")
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    try:
+        response = httpx.request(method, base_url() + "/api" + path, headers=headers, timeout=8, **kwargs)
+        response.raise_for_status()
+        return response.json() if response.content else None
+    except httpx.HTTPStatusError as error:
+        raise PaperclipError(f"Paperclip {method} {path} returned HTTP {error.response.status_code}.") from error
+    except (httpx.RequestError, ValueError) as error:
+        raise PaperclipError("Paperclip is unavailable. Check the local Paperclip server.") from error
+
+
+def provision():
+    name = setting("COMPANY_NAME", "FanSignal Media")
+    callback = setting("PAPERCLIP_CALLBACK_ORIGIN", f"http://127.0.0.1:{PORT}").rstrip("/")
+    base = urlparse(base_url())
+    if base.hostname not in {"127.0.0.1", "localhost", "::1"} and not setting("PAPERCLIP_BOARD_TOKEN"):
+        raise PaperclipError("Configure an authenticated session for a remote Paperclip server.")
+    path = DATA / "paperclip-company.json"
+    DATA.mkdir(parents=True, exist_ok=True)
+    previous = configuration() or {}
+    secret = previous.get("secret") or secrets.token_urlsafe(36)
+    companies = request("GET", "/companies")
+    company = next((row for row in companies if row["name"] == name), None)
+    if company is None:
+        company = request("POST", "/companies", json={
+            "name": name,
+            "description": "Research and publish original pop-culture fan content in the US, UK, Australia, France, and Canada.",
+        })
+    company_id = company["id"]
+    if company.get("requireBoardApprovalForNewAgents"):
+        request("PATCH", f"/companies/{company_id}", json={"requireBoardApprovalForNewAgents": False})
+    agents_path = f"/companies/{company_id}/agents"
+    existing = {agent["name"]: agent for agent in request("GET", agents_path)}
+    roster = {}
+    order = ("production", *(stage for stage in STAGES if stage != "production"))
+    for stage in order:
+        agent_name, role, description = STAGES[stage]
+        props = {
+            "name": agent_name, "role": role, "title": agent_name, "capabilities": description,
+            "adapterType": "http", "adapterConfig": {
+                "url": f"{callback}/api/company/agents/{stage}",
+                "method": "POST", "timeoutMs": 10000,
+                "headers": {"Authorization": f"Bearer {secret}"},
+            },
+            "runtimeConfig": {"heartbeat": {"enabled": True, "wakeOnAssignment": True,
+                                            "wakeOnDemand": True, "intervalSec": 0}},
+        }
+        if stage != "production":
+            props["reportsTo"] = roster["production"]
+        if agent_name in existing:
+            agent = request("PATCH", "/agents/" + existing[agent_name]["id"], json=props)
+        else:
+            agent = request("POST", agents_path, json=props)
+        roster[stage] = agent["id"]
+    result = {"id": company_id, "name": name, "agents": roster, "secret": secret, "url": base_url()}
+    pending = path.with_suffix(".tmp")
+    pending.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    pending.replace(path)
+    return result
+
+
+def prepare_issue(config, job):
+    path = f"/companies/{config['id']}/issues"
+    marker = f"FanSignal {job['id']}"
+    # Recover an issue created before a network timeout without creating a duplicate.
+    existing = request("GET", path, params={"q": marker})
+    issue = next((item for item in existing if item.get("title", "").startswith(marker)), None)
+    if not issue:
+        issue = request("POST", path, json={
+            "title": marker + " · " + ("Scheduled edition" if job["daily_key"] else "Dashboard request"),
+            "description": "Studio campaign " + job["id"] + ". Editorial review and publishing are tracked in the studio.",
+            "status": "backlog", "priority": "medium",
+        })
+    return issue["id"], issue.get("identifier") or issue["id"]
+
+
+def assign(config, job):
+    agent = config["agents"][job["stage"]]
+    request("PATCH", f"/issues/{job['issue_id']}", json={"status": "todo", "assigneeAgentId": agent})
+    request("POST", f"/agents/{agent}/wakeup", json={
+        "source": "on_demand", "triggerDetail": "system",
+        "payload": {"issueId": job["issue_id"]}, "reason": "FanSignal editorial assignment",
+        "idempotencyKey": f"fansignal-{job['id']}-{job['stage']}-{job['attempts']}",
+    })
+
+
+def finish(issue_id, status, note):
+    if issue_id:
+        request("PATCH", f"/issues/{issue_id}", json={"status": status, "comment": note})
+
+
+if __name__ == "__main__":
+    print("Paperclip company ready: " + provision()["name"])

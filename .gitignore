@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+client_secret*.json
+.venv/
+.deps/
+data/
+__pycache__/
+*.py[cod]
