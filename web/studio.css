@@ -143,6 +143,16 @@ nav #nav-approvals { margin-left: auto; padding: 2px 7px; border-radius: 20px; b
 .preview-detail .preview-body { margin-top: 0; }
 .research-note { margin-bottom: 10px; }
 .metric-row:hover { border-color: var(--accent); }
+.series-button { margin-top: 12px; }
+.retention-cohorts { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); margin: 14px 0; }
+.retention-cohorts > div { border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: var(--input); }
+.retention-cohorts small, .retention-table small { display: block; color: var(--muted); margin-top: 5px; }
+.retention-scroll { overflow-x: auto; }
+.retention-table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+.retention-table th, .retention-table td { border-bottom: 1px solid var(--border); text-align: left; padding: 12px 9px; }
+.retention-table td { min-width: 145px; }
+.retention-table a { color: var(--text); text-decoration: underline; text-underline-offset: .2em; }
+.retention-table th[scope="row"] small { font-weight: normal; }
 .source-warnings { padding-left: 20px; margin-bottom: 0; font-size: .85rem; }
 #revenue { margin-top: 15px; }
 dt { color: var(--muted); }

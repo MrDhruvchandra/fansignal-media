@@ -73,13 +73,19 @@ The scheduler starts one research campaign per two-hour UTC slot while the studi
 - The production agent uses matching licensed photos as backgrounds for Short and Reel text overlays. It mixes licensed background music under generic narration from Windows Speech or eSpeak, or plays music on its own when no matching voice is installed. The caption preview and publish requests include the photo and music credits.
 - The audience analyst refreshes measured views and likes. The programming agent alternates discovery with follow-ups on topics that have performed well on your YouTube channel.
 
+### Cinematic video defaults
+
+Shorts and Reels use image-first framing, gentle camera motion, and captions that change in short beats. The Executive Producer’s [visual production profile](studio/visual-production.md) records the treatment and how to label ImageGen illustrations. The updated renderer applies this treatment to automated campaigns when installed.
+
 ### Reel media library
 
 Run `python -m studio.editorial_media` to install the starter Michael Jackson photographs from the Ronald Reagan Library and the licensed instrumental *Funk Game Loop* by Kevin MacLeod. Run it with the same data directory as the dashboard.
 
 For other subjects, save licensed photos in `editorial-assets/` in the data directory and add entries to `photo-library.json`. Each entry needs `subject`, `file`, an on-screen `label` with the event or year, `credit`, `source_url` and `license_url`. The renderer chooses up to two matching photos using the draft title.
 
-For music mixed into the video, save licensed audio in `music/` in the data directory and add entries to `music-library.json` with `file`, `credit` and `license_url`. Use `regions` to limit a track to markets such as `["US", "GB"]`. When a licensed track is trending, add `trend_url` and `trending_until` in YYYY-MM-DD format to prioritize it while the trend is current.
+The default English audio uses the local Kokoro-82M voices George, Heart, Puck, and Bella. A new installation can enable the ensemble by placing `kokoro-v1.0.onnx` and `voices-v1.0.bin` in `models/kokoro/` under the studio data directory and installing `kokoro-onnx==0.6.0` into its `packages/` subdirectory with `pip install --target`. Place the approved instrumental at `music/fansignal-soft-piano.wav`. The renderer chooses a passage for each draft and lowers the score while a narrator speaks. French drafts use the existing locale-specific narrator. The local data directory holds the audio assets across app restarts.
+
+For catalog music used when the original score is unavailable, save licensed audio in `music/` in the data directory and add entries to `music-library.json` with `file`, `credit` and `license_url`. Use `regions` to limit a track to markets such as `["US", "GB"]`. When a licensed track is trending, add `trend_url` and `trending_until` in YYYY-MM-DD format to prioritize it while the trend is current.
 
 For music added during upload, enter a song in **Sound to add at upload** when editing a vertical draft. The studio renders a video-only MP4 and lists the suggested song in the draft. Download the video and add the song in the YouTube app's Shorts editor. These drafts use the mobile upload flow because the API accepts the finished file. [YouTube Shorts sound tools](https://support.google.com/youtube/answer/16215842)
 
@@ -88,6 +94,24 @@ For music added during upload, enter a song in **Sound to add at upload** when e
 Ollama is the default. Start it and set `COMPANY_MODEL` to an installed model. `qwen3:8b` is the default on a new setup. Use a smaller model on a lower-memory PC. Source-led editions can use verified facts and fixed treatments when AI is offline. New topics need a model.
 
 For optional cloud copywriting, choose `COMPANY_AI_PROVIDER=openai` and set `ENABLE_CLOUD=1`, `OPENAI_API_KEY`, `OPENAI_MODEL` and `CLOUD_DRAFTS_PER_MONTH`. Monthly limits count attempted requests.
+
+## Pop History and retention
+
+On every third scheduled edition, FanSignal tries a Pop History episode when the format is a Short and an unused, sourced script has a credited photo. You can also queue an episode for approval from the dashboard. Analytics compares release day and the first seven Pacific reporting days for Pop History and other Shorts. YouTube reports may take several days to arrive.
+
+Enable the **YouTube Analytics API** for the same Google Cloud project as your YouTube OAuth client. If the current token lacks permission, authorize the read-only Analytics scope and set the resulting refresh token as `YOUTUBE_ANALYTICS_REFRESH_TOKEN` in the local environment. The publishing token stays in place. [YouTube Analytics authorization](https://developers.google.com/youtube/reporting/guides/authorization)
+
+## Paperclip Product team
+
+Run this from the feature checkout with the same `STUDIO_DATA` and Paperclip connection as your studio. Use a separate clone of the private GitHub repo for the Product workspace.
+
+```powershell
+python -m studio.product provision --workspace C:\path\to\product-checkout
+```
+
+The Product project has a lead, an engineer, a retention review ticket, and a long-form pilot backlog item. The studio updates the retention review issue as reports arrive. Run `python -m studio.product sync-evidence` against the studio data to refresh the issue on demand. The team can use the ticket to compare formats and recommend a pilot topic.
+
+The agents start paused. Before assigning an engineer a ticket, test its Codex login and isolated worktree in Paperclip. Set `PRODUCT_GITHUB_TOKEN` to a repo-scoped credential with Contents and Pull requests write access in the agent’s isolated GitHub environment. Restrict direct pushes to `main` in GitHub. Configure network access for the agent and verify it on a test issue before resuming development. Its issue worktree uses a `codex/product-*` branch. From that branch, `python -m studio.product submit --title "Feature name"` pushes the branch and opens a draft pull request against `main`. The reviewer controls merge and deployment. [Paperclip GitHub workflow](https://github.com/paperclipai/paperclip-docs/blob/main/docs/how-to/connect-agent-to-github.md)
 
 ## Connect publishing accounts
 

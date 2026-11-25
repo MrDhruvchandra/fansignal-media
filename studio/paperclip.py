@@ -1,5 +1,6 @@
 import json
 import secrets
+from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
@@ -50,6 +51,31 @@ def request(method, path, **kwargs):
         raise PaperclipError("Paperclip is unavailable. Check the local Paperclip server.") from error
 
 
+def configure_visual_default(agent_id):
+    path = f"/agents/{agent_id}/instructions-bundle"
+    entry = request("GET", path).get("entryFile") or "AGENTS.md"
+    try:
+        current = request("GET", path + "/file", params={"path": entry})
+    except PaperclipError as error:
+        cause = error.__cause__
+        if not isinstance(cause, httpx.HTTPStatusError) or cause.response.status_code != 404:
+            raise
+        current = {}
+    original = current.get("content", "")
+    begin = "<!-- fansignal-cinematic-default -->"
+    end = "<!-- /fansignal-cinematic-default -->"
+    profile = Path(__file__).with_name("visual-production.md").read_text(encoding="utf-8").strip()
+    block = f"{begin}\n{profile}\n{end}"
+    prefix, marker, suffix = original.partition(begin)
+    if marker and end in suffix:
+        merged = prefix + block + suffix.partition(end)[2]
+    else:
+        merged = (original.rstrip() + "\n\n" if original else "") + block + "\n"
+    if merged != original:
+        revision = (current.get("revision") or {}).get("id")
+        request("PUT", path + "/file", json={"path": entry, "content": merged, "baseRevisionId": revision})
+
+
 def provision():
     name = setting("COMPANY_NAME", "FanSignal Media")
     callback = setting("PAPERCLIP_CALLBACK_ORIGIN", f"http://127.0.0.1:{PORT}").rstrip("/")
@@ -93,6 +119,7 @@ def provision():
         else:
             agent = request("POST", agents_path, json=props)
         roster[stage] = agent["id"]
+    configure_visual_default(roster["production"])
     result = {"id": company_id, "name": name, "agents": roster, "secret": secret, "url": base_url()}
     pending = path.with_suffix(".tmp")
     pending.write_text(json.dumps(result, indent=2), encoding="utf-8")

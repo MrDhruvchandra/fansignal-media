@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
-from . import company
+from . import company, retention
 from .config import MEDIA, PORT, ROOT, cloud_limit, enabled, setting
 from .creation import StudioError, cloud_ready, create_draft, ffmpeg, render
 from .editorial_media import credited_caption
@@ -81,10 +81,11 @@ def run_generation(record):
         record = dict(record)
         if record["provider"] == "company":
             with db() as conn:
-                campaign = conn.execute("SELECT region,beat FROM campaign WHERE content_id=?", (record["id"],)).fetchone()
+                campaign = conn.execute("SELECT region,beat,series FROM campaign WHERE content_id=?", (record["id"],)).fetchone()
             if campaign:
                 record.update({"voice_language": company.MARKETS[campaign["region"]][2],
-                               "visual_style": campaign["beat"], "market": campaign["region"]})
+                               "visual_style": campaign["beat"], "market": campaign["region"],
+                               "series": campaign["series"]})
         if record["draft"]:
             draft, model = Draft.model_validate_json(record["draft"]), record["model"]
         else:
@@ -203,7 +204,7 @@ def serialize(conn, row):
     result.pop("brief")
     result["deliveries"] = [dict(value) for value in conn.execute(
         "SELECT * FROM delivery WHERE content_id=? ORDER BY platform", (row["id"],))]
-    campaign = conn.execute("SELECT id, state, beat, region, review_reason FROM campaign WHERE content_id=?",
+    campaign = conn.execute("SELECT id, state, beat, region, review_reason, series FROM campaign WHERE content_id=?",
                             (row["id"],)).fetchone()
     if campaign:
         result["campaign"] = dict(campaign)
@@ -253,6 +254,7 @@ def status():
             "connections": {platform: connection_ready(platform) for platform in ("youtube", "instagram")},
             "youtube_privacy": setting("YOUTUBE_PRIVACY", "private"),
             "company": company.snapshot(conn),
+            "retention": retention.snapshot(conn),
         }
 
 
@@ -423,7 +425,7 @@ def pause(payload: Pause):
 @app.post("/api/analytics/refresh")
 def refresh_metrics():
     updated, errors = company.refresh_delivery_metrics(force=True)
-    return {"updated": updated, "errors": errors}
+    return {"updated": updated, "errors": errors, "retention_updated": retention.refresh(force=True)}
 
 
 def media_file(content_id, filename):

@@ -36,6 +36,13 @@ def initialize():
                 views INTEGER, likes INTEGER, measured_at TEXT,
                 PRIMARY KEY (content_id, platform)
             );
+            CREATE TABLE IF NOT EXISTS youtube_retention (
+                content_id TEXT NOT NULL REFERENCES content(id),
+                days INTEGER NOT NULL CHECK(days IN (1, 7)),
+                checked_at TEXT NOT NULL, engaged_views INTEGER,
+                average_view_percentage REAL, subscribers_gained INTEGER,
+                PRIMARY KEY(content_id, days)
+            );
             CREATE TABLE IF NOT EXISTS cloud_usage (
                 month TEXT PRIMARY KEY, calls INTEGER NOT NULL
             );

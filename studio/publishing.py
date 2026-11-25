@@ -69,11 +69,11 @@ def instagram_media_url(content_id, filename):
             f"?expires={expires}&signature={media_signature(content_id, filename, expires)}")
 
 
-def google_headers(client):
+def google_headers(client, refresh_token=None):
     response = client.post("https://oauth2.googleapis.com/token", data={
         "client_id": setting("YOUTUBE_CLIENT_ID"),
         "client_secret": setting("YOUTUBE_CLIENT_SECRET"),
-        "refresh_token": setting("YOUTUBE_REFRESH_TOKEN"),
+        "refresh_token": refresh_token or setting("YOUTUBE_REFRESH_TOKEN"),
         "grant_type": "refresh_token",
     })
     response.raise_for_status()

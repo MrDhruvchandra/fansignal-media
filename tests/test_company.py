@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from studio import company, creation, main, store
+from studio import company, creation, main, pop_history, store
 from studio.research import evidence_library
 
 
@@ -86,6 +86,41 @@ class CompanyTests(unittest.TestCase):
             self.assertEqual(scheduled["stage"], "publishing")
             deliveries = self.client.get(path).json()["deliveries"]
             self.assertEqual([row["platform"] for row in deliveries], ["instagram"])
+
+    def test_dashboard_pop_history_is_tagged_and_still_requires_approval(self):
+        def render(record, _draft):
+            folder = company.MEDIA / record["id"]
+            folder.mkdir(exist_ok=True)
+            (folder / "short.mp4").write_bytes(bytes(2048))
+            self.assertEqual(record["series"], "pop-history")
+            return True
+
+        with patch.object(company, "photos_for", return_value=[object()]), \
+                patch.object(company, "render", side_effect=render):
+            identity = self.client.post("/api/company/campaigns", json={"series": "pop-history", "region": "FR"}).json()["id"]
+            job = self.advance(identity, "waiting_approval")
+        self.assertEqual(job["series"], "pop-history")
+        draft = self.client.get(f"/api/content/{job['content_id']}").json()
+        self.assertEqual(draft["state"], "review")
+        self.assertEqual(draft["campaign"]["series"], "pop-history")
+        self.assertIn(pop_history.FRENCH_NAME, draft["draft"]["caption"])
+        self.assertEqual(draft["deliveries"], [])
+        self.assertTrue(draft["sources"])
+
+    def test_series_in_scheduled_rotation_keeps_explicit_beat_and_rejects_invalid_requests(self):
+        self.assertEqual(self.client.post("/api/company/campaigns", json={
+            "series": "pop-history", "format": "post",
+        }).status_code, 422)
+        with store.db() as conn:
+            identity = company.insert_campaign(conn, company.Campaign(beat="k-pop"), "2026-01-01T00:00:00+00:00")
+            job = dict(conn.execute("SELECT * FROM campaign WHERE id=?", (identity,)).fetchone())
+        facts = {"candidates": evidence_library()}
+        with patch.object(company, "photos_for", return_value=[object()]):
+            company.strategy(job, facts)
+        self.assertEqual(facts["episode_id"], "pop-history-bts-hot100")
+        with store.db() as conn:
+            saved = conn.execute("SELECT series, forced_review FROM campaign WHERE id=?", (identity,)).fetchone()
+        self.assertEqual(tuple(saved), ("pop-history", 0))
 
     def test_scheduled_editions_are_idempotent_per_two_hour_slot(self):
         controls = self.client.put("/api/company/controls", json={"daily": True, "mode": "autopilot"})
