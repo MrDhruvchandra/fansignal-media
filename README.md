@@ -73,6 +73,10 @@ The scheduler starts one research campaign per two-hour UTC slot while the studi
 - The production agent uses matching licensed photos as backgrounds for Short and Reel text overlays. It mixes licensed background music under generic narration from Windows Speech or eSpeak, or plays music on its own when no matching voice is installed. The caption preview and publish requests include the photo and music credits.
 - The audience analyst refreshes measured views and likes. The programming agent alternates discovery with follow-ups on topics that have performed well on your YouTube channel.
 
+### Cinematic video defaults
+
+Shorts and Reels use image-first framing, gentle camera motion, and captions that change in short beats. The Executive Producer’s [visual production profile](studio/visual-production.md) records the treatment and how to label ImageGen illustrations. The updated renderer applies this treatment to automated campaigns when installed.
+
 ### Reel media library
 
 Run `python -m studio.editorial_media` to install the starter Michael Jackson photographs from the Ronald Reagan Library and the licensed instrumental *Funk Game Loop* by Kevin MacLeod. Run it with the same data directory as the dashboard.
