@@ -65,6 +65,7 @@
                 <label>Scheduled format<select name="format"><option value="vertical">Short / Reel</option><option value="post">Instagram image post</option></select></label>
               </div>
               <div class="form-footer"><button class="secondary" type="submit">Save settings</button><button class="quiet" type="button" id="run-edition">Draft an edition for review</button></div>
+              <button class="quiet series-button" type="button" id="run-pop-history">Draft a Pop History in 30 Seconds episode</button>
             </form>
           </section>
         </div>
@@ -103,6 +104,15 @@
       <section data-page="analytics" hidden>
         <div class="page-head"><h1>Channel analytics</h1><p>Review metrics for posts published through the studio.</p></div>
         <div id="totals" class="stats"></div>
+        <section class="panel recent">
+          <div class="panel-head"><div><h2>Shorts retention</h2><p>Compare release day and the first seven reporting days in Pacific time.</p></div></div>
+          <p id="retention-status" class="muted" role="status"></p>
+          <div id="retention-cohorts" class="retention-cohorts"></div>
+          <div class="retention-scroll"><table class="retention-table" id="retention-table" hidden>
+            <thead><tr><th scope="col">Short</th><th scope="col">Release day</th><th scope="col">First 7 days</th></tr></thead>
+            <tbody id="retention-rows"></tbody>
+          </table></div>
+        </section>
         <section class="panel recent"><div class="panel-head"><h2>Published content</h2><button class="secondary" id="refresh-metrics" type="button">Refresh metrics</button></div><p id="refresh-result" class="muted" role="status"></p><div id="metrics"></div></section>
       </section>
 

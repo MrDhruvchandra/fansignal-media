@@ -12,6 +12,7 @@ import httpx
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from .config import MEDIA, cloud_limit, enabled, setting
+from .pop_history import SERIES, NAME, FRENCH_NAME
 from .editorial_media import music_for, photos_for, write_credits
 from .models import Draft
 from .store import reserve_cloud_call
@@ -142,7 +143,7 @@ def fitted(draw, value, width, max_lines, start_size, minimum=25):
     raise StudioError("One of the scene texts is too long for the visual template.")
 
 
-def photo_frame(path, brand, scene, photo, index, language):
+def photo_frame(path, brand, scene, photo, index, language, series=None):
     with Image.open(photo.path) as source:
         image = ImageOps.exif_transpose(source).convert("RGB")
     if image.width > image.height:
@@ -161,6 +162,11 @@ def photo_frame(path, brand, scene, photo, index, language):
     kicker, kicker_face = fitted(draw, brand.upper(), 755, 1, 33, minimum=17)
     draw.text((74, 142), kicker, fill="#ffffff", font=kicker_face)
     draw.rounded_rectangle((74, 205, 143, 213), radius=4, fill="#ffd578")
+    if series == SERIES:
+        series_name = FRENCH_NAME if language == "fr" else NAME
+        mark, face = fitted(draw, series_name.upper(), 870, 1, 29, minimum=19)
+        draw.rounded_rectangle((74, 242, 1004, 314), radius=12, fill="#100f17")
+        draw.text((96, 261), mark, fill="#ffd578", font=face)
     label, label_face = fitted(draw, photo.label, 800, 1, 27, minimum=17)
     draw.text((74, 1064), label, fill="#ffd578", font=label_face, stroke_width=1, stroke_fill="#100f17")
     content, face = fitted(draw, scene, 800, 5, 85, minimum=36)
@@ -295,7 +301,7 @@ def render(record, draft):
         filename = f"frame-{index}.jpg"
         if photos:
             photo = photos[index % len(photos)]
-            photo_frame(folder / filename, record["brand"], scene, photo, index, language)
+            photo_frame(folder / filename, record["brand"], scene, photo, index, language, record.get("series"))
             credits[photo.credit] = None
         else:
             frame(folder / filename, record["brand"], draft.title, scene, index, len(draft.scenes), 1920,

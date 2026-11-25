@@ -8,9 +8,9 @@ from typing import Literal
 from uuid import uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 
-from . import paperclip
+from . import paperclip, pop_history, product, retention
 from .config import MEDIA, cloud_limit, enabled, setting
 from .creation import StudioError, cloud_ready, render
 from .editorial_media import media_credits, photos_for
@@ -36,6 +36,13 @@ class Campaign(BaseModel):
     format: Literal["vertical", "post"] = "vertical"
     review: bool = False
     sources: list[HttpUrl] = Field(default_factory=list, max_length=5)
+    series: Literal["pop-history"] | None = None
+
+    @model_validator(mode="after")
+    def check_series_request(self):
+        if self.series and (self.format != "vertical" or self.prompt or self.sources):
+            raise ValueError("A Pop History episode is a Short written from the series catalog.")
+        return self
 
 
 class Controls(BaseModel):
@@ -73,6 +80,9 @@ def initialize():
                 stage TEXT NOT NULL, run_id TEXT UNIQUE, detail TEXT NOT NULL, created_at TEXT NOT NULL
             );
         """)
+        columns = {column["name"] for column in conn.execute("PRAGMA table_info(campaign)")}
+        if "series" not in columns:
+            conn.execute("ALTER TABLE campaign ADD COLUMN series TEXT")
         conn.execute("UPDATE campaign SET state='ready' WHERE state='running'")
 
 
@@ -101,10 +111,10 @@ def set_controls(payload):
 def insert_campaign(conn, payload, daily_key=None):
     identity, now = uuid4().hex, timestamp()
     result = conn.execute("""INSERT OR IGNORE INTO campaign
-        (id,daily_key,prompt,beat,region,format,forced_review,user_sources,stage,state,created_at,updated_at,next_at)
-        VALUES (?,?,?,?,?,?,?,?,'research','queued',?,?,?)""",
+        (id,daily_key,prompt,beat,region,format,forced_review,user_sources,series,stage,state,created_at,updated_at,next_at)
+        VALUES (?,?,?,?,?,?,?,?,?,'research','queued',?,?,?)""",
         (identity, daily_key, payload.prompt, payload.beat, payload.region, payload.format,
-         daily_key is None, json.dumps([str(url) for url in payload.sources]), now, now, now))
+         daily_key is None, json.dumps([str(url) for url in payload.sources]), payload.series, now, now, now))
     if result.rowcount:
         event(conn, identity, "research", "Scheduled research queued." if daily_key else "Dashboard request received.")
         return identity
@@ -212,10 +222,18 @@ def strategy(job, data):
     with db() as conn:
         used = {row[0] for row in conn.execute(
             "SELECT source_key FROM campaign WHERE id<>? AND source_key IS NOT NULL AND state<>'cancelled'", (job["id"],))}
-        top_owned = conn.execute("""SELECT campaign.beat FROM campaign JOIN delivery
-               ON campaign.content_id=delivery.content_id WHERE delivery.platform='youtube'
-               AND delivery.views IS NOT NULL AND delivery.measured_at>=? AND campaign.beat<>'auto'
-               ORDER BY delivery.views DESC LIMIT 1""", (after(-30 * 86400),)).fetchone()
+        top_owned = conn.execute("""SELECT campaign.beat FROM campaign
+                            JOIN youtube_retention ON campaign.content_id=youtube_retention.content_id
+                            JOIN delivery ON campaign.content_id=delivery.content_id AND delivery.platform='youtube'
+                            WHERE days=7 AND engaged_views>0 AND campaign.beat<>'auto'
+                            AND delivery.updated_at>=?
+                            ORDER BY subscribers_gained DESC, engaged_views DESC, average_view_percentage DESC LIMIT 1""",
+                            (after(-30 * 86400),)).fetchone()
+        if not top_owned:
+            top_owned = conn.execute("""SELECT campaign.beat FROM campaign JOIN delivery
+                               ON campaign.content_id=delivery.content_id WHERE delivery.platform='youtube'
+                               AND delivery.views IS NOT NULL AND delivery.measured_at>=? AND campaign.beat<>'auto'
+                               ORDER BY delivery.views DESC LIMIT 1""", (after(-30 * 86400),)).fetchone()
         if job["daily_key"]:
             recent = conn.execute("SELECT count(*) FROM campaign WHERE daily_key<?", (job["daily_key"],)).fetchone()[0]
         else:
@@ -232,6 +250,22 @@ def strategy(job, data):
         }.items() if re.search(pattern, prompt.casefold())), target)
     if target == "auto":
         target = tuple(MARKETS)[recent % len(MARKETS)]
+
+    if job["series"] or (job["daily_key"] and job["format"] == "vertical" and recent % 3 == 0):
+        episode_id = next((key for key, episode in pop_history.EPISODES.items()
+                           if key not in used and job["beat"] in {"auto", episode.beat}
+                           and photos_for(episode.subject)), None)
+        if episode_id:
+            episode = pop_history.EPISODES[episode_id]
+            data.update({"episode_id": episode_id, "market": target, "language": MARKETS[target][2],
+                         "program": pop_history.NAME, "source": {"url": episode.sources[0]}})
+            with db() as conn:
+                conn.execute("UPDATE campaign SET region=?, beat=?, source_key=?, series=? WHERE id=?",
+                             (target, episode.beat, episode_id, pop_history.SERIES, job["id"]))
+            return f"Selected a {pop_history.NAME} episode for {MARKETS[target][0]}."
+        if job["series"]:
+            raise StudioError("No unused Pop History script with a credited photo is available.")
+
     regional = next((row["beat"] for row in signals if row["region"] == target), None)
     proven = top_owned[0] if top_owned else None
     follow_up = proven if not job["prompt"] and recent % 3 == 0 else None
@@ -312,6 +346,11 @@ def constrained_copy(source, language, tone, format):
 def writer(job, data):
     source = data["source"]
     language = data["language"]
+    if data.get("episode_id"):
+        episode = pop_history.EPISODES[data["episode_id"]]
+        data.update({"draft": episode.draft(language).model_dump(), "source_urls": list(episode.sources),
+                     "flags": [], "model": "Pop History editorial script"})
+        return "Pop History narration and source references prepared."
     prompt = job["prompt"]
     source_urls = json.loads(job["user_sources"])
     flags = []
@@ -371,7 +410,8 @@ def production(job, data):
             json.dumps(data["source_urls"]), now, now, draft.model_dump_json(), data["model"]))
         conn.execute("UPDATE campaign SET content_id=? WHERE id=?", (content_id, job["id"]))
         record = dict(conn.execute("SELECT * FROM content WHERE id=?", (content_id,)).fetchone())
-    record.update({"voice_language": data["language"], "visual_style": job["beat"], "market": data["market"]})
+    record.update({"voice_language": data["language"], "visual_style": job["beat"], "market": data["market"],
+                   "series": job["series"]})
     narration_ready = render(record, draft)
     if job["format"] == "vertical":
         return "Motion video rendered with narration." if narration_ready else "Motion video rendered with on-screen captions."
@@ -632,6 +672,8 @@ def work(stop):
                         active = not paused(conn)
                     if active and enabled("ENABLE_PUBLISHING"):
                         refresh_delivery_metrics()
+                        retention.refresh()
+                        product.sync_evidence_if_changed()
         except Exception:
             LOG.exception("Company worker could not advance the campaign")
         stop.wait(2)
@@ -671,7 +713,7 @@ def snapshot(conn):
     config = paperclip.configuration()
     rows = []
     for row in conn.execute("""SELECT id,daily_key,beat,region,format,stage,state,prompt,error,issue_label,
-                               content_id,created_at,review_reason FROM campaign ORDER BY created_at DESC,rowid DESC LIMIT 80"""):
+                               content_id,created_at,review_reason,series FROM campaign ORDER BY created_at DESC,rowid DESC LIMIT 80"""):
         rows.append(dict(row))
     activity = [dict(row) for row in conn.execute("""SELECT campaign_id,stage,detail,created_at
                                                     FROM campaign_event ORDER BY id DESC LIMIT 25""")]

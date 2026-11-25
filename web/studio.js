@@ -87,7 +87,8 @@ function draftList(items, empty) {
   return '<div class="draft-list">' + items.map(draft =>
     '<button type="button" class="draft-row" data-draft="' + escape(draft.id) + '"><span><strong>' +
     escape(draft.draft?.title || draft.topic) + '</strong><small>' + escape(draft.brand) + ' · ' +
-    (draft.format === "post" ? "Instagram post" : "Short / Reel") +
+    (draft.campaign?.series === "pop-history" ? "Pop History in 30 Seconds" :
+      draft.format === "post" ? "Instagram post" : "Short / Reel") +
     (draft.campaign ? " · " + escape(studio.company.markets[draft.campaign.region] || "") : "") + '</small></span>' +
     badge(displayState(draft)) + '</button>').join("") + '</div>';
 }
@@ -211,6 +212,7 @@ function renderStudio() {
   renderCompany();
   updateConnections();
   renderMetrics();
+  renderRetention();
 }
 
 function renderLibrary() {
@@ -312,6 +314,43 @@ function renderMetrics() {
     '<p class="muted">Metrics will appear after publishing.</p>';
 }
 
+function renderRetention() {
+  const retention = studio.retention;
+  const posts = retention.posts;
+  const message = retention.error || (posts.length
+    ? "YouTube can take several days to report these metrics."
+    : "Retention will appear after YouTube reports data for your published Shorts.");
+  $("#retention-status").textContent = message;
+  $("#retention-table").hidden = !posts.length;
+  const format = new Intl.NumberFormat(undefined, {maximumFractionDigits: 1});
+  function windowCell(report) {
+    if (report.engaged_views == null) {
+      return '<small class="muted">' + (report.pending ? "Pending report" : "No data reported") + '</small>';
+    }
+    return '<strong>' + format.format(report.engaged_views) + ' engaged views</strong><small>' +
+      format.format(report.average_view_percentage) + '% watched · +' +
+      format.format(report.subscribers_gained) + ' subscribers</small>';
+  }
+  $("#retention-rows").innerHTML = posts.map(post =>
+    '<tr><th scope="row"><a href="#review/' + escape(post.id) + '">' + escape(post.title) + '</a><small>' +
+    (post.series === "pop-history" ? "Pop History in 30 Seconds" : "Other Shorts") + '</small></th><td>' +
+    windowCell(post.windows[1]) + '</td><td>' + windowCell(post.windows[7]) + '</td></tr>').join("");
+  $("#retention-cohorts").innerHTML = [
+    ["Pop History in 30 Seconds", true], ["Other Shorts", false]
+  ].map(([name, series]) => {
+    const eligible = posts.filter(post => (post.series === "pop-history") === series);
+    const reports = eligible.map(post => post.windows[7]).filter(report => report.engaged_views != null);
+    const count = reports.length;
+    const engaged = reports.reduce((sum, report) => sum + report.engaged_views, 0);
+    const watched = reports.reduce((sum, report) => sum + report.average_view_percentage, 0);
+    const subscribers = reports.reduce((sum, report) => sum + report.subscribers_gained, 0);
+    return '<div><strong>' + name + '</strong><small>First 7 days · ' + count + ' of ' +
+      eligible.length + ' Shorts reported</small>' + (count ? '<small>' +
+      format.format(engaged / count) + ' engaged views per Short · ' + format.format(watched / count) +
+      '% average watched · +' + format.format(subscribers) + ' subscribers total</small>' : '') + '</div>';
+  }).join("");
+}
+
 async function refresh() {
   const current = revision;
   try {
@@ -373,6 +412,11 @@ $("#run-edition").addEventListener("click", event => action(event.currentTarget,
     beat: studio.company.controls.beat, format: studio.company.controls.format,
   }, "POST");
   notice("Edition queued for review.");
+}));
+
+$("#run-pop-history").addEventListener("click", event => action(event.currentTarget, async () => {
+  await api("/api/company/campaigns", {series: "pop-history"}, "POST");
+  notice("Pop History episode queued for review.");
 }));
 
 $("#library-filter").addEventListener("change", () => { if (studio) renderLibrary(); });
@@ -448,7 +492,8 @@ $("#refresh-metrics").addEventListener("click", event => {
     output.textContent = "Refreshing…";
     try {
       const result = await api("/api/analytics/refresh", undefined, "POST");
-      output.textContent = "Updated " + result.updated + " deliveries. " + result.errors.join(" ");
+      output.textContent = "Updated " + result.updated + " deliveries and saved " + result.retention_updated +
+        " retention reports. " + result.errors.join(" ");
     } catch (error) {
       output.textContent = error.message;
     }

@@ -89,6 +89,24 @@ Ollama is the default. Start it and set `COMPANY_MODEL` to an installed model. `
 
 For optional cloud copywriting, choose `COMPANY_AI_PROVIDER=openai` and set `ENABLE_CLOUD=1`, `OPENAI_API_KEY`, `OPENAI_MODEL` and `CLOUD_DRAFTS_PER_MONTH`. Monthly limits count attempted requests.
 
+## Pop History and retention
+
+On every third scheduled edition, FanSignal tries a Pop History episode when the format is a Short and an unused, sourced script has a credited photo. You can also queue an episode for approval from the dashboard. Analytics compares release day and the first seven Pacific reporting days for Pop History and other Shorts. YouTube reports may take several days to arrive.
+
+Enable the **YouTube Analytics API** for the same Google Cloud project as your YouTube OAuth client. If the current token lacks permission, authorize the read-only Analytics scope and set the resulting refresh token as `YOUTUBE_ANALYTICS_REFRESH_TOKEN` in the local environment. The publishing token stays in place. [YouTube Analytics authorization](https://developers.google.com/youtube/reporting/guides/authorization)
+
+## Paperclip Product team
+
+Run this from the feature checkout with the same `STUDIO_DATA` and Paperclip connection as your studio. Use a separate clone of the private GitHub repo for the Product workspace.
+
+```powershell
+python -m studio.product provision --workspace C:\path\to\product-checkout
+```
+
+The Product project has a lead, an engineer, a retention review ticket, and a long-form pilot backlog item. The studio updates the retention review issue as reports arrive. Run `python -m studio.product sync-evidence` against the studio data to refresh the issue on demand. The team can use the ticket to compare formats and recommend a pilot topic.
+
+The agents start paused. Before assigning an engineer a ticket, test its Codex login and isolated worktree in Paperclip. Set `PRODUCT_GITHUB_TOKEN` to a repo-scoped credential with Contents and Pull requests write access in the agent’s isolated GitHub environment. Restrict direct pushes to `main` in GitHub. Configure network access for the agent and verify it on a test issue before resuming development. Its issue worktree uses a `codex/product-*` branch. From that branch, `python -m studio.product submit --title "Feature name"` pushes the branch and opens a draft pull request against `main`. The reviewer controls merge and deployment. [Paperclip GitHub workflow](https://github.com/paperclipai/paperclip-docs/blob/main/docs/how-to/connect-agent-to-github.md)
+
 ## Connect publishing accounts
 
 Publishing begins after you enable distribution and provide credentials for at least one destination. The pause button stops new work from being claimed. Existing in-flight work can finish.
