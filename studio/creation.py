@@ -11,6 +11,7 @@ from pathlib import Path
 import httpx
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
+from . import audio as studio_audio
 from .config import MEDIA, cloud_limit, enabled, setting
 from .pop_history import SERIES, NAME, FRENCH_NAME
 from .editorial_media import music_for, photos_for, write_credits
@@ -295,13 +296,21 @@ def render(record, draft):
     if not binary:
         raise StudioError("FFmpeg is required to render Shorts and Reels.")
     photos = photos_for(draft.title)
+    original_score = False
+    narration_credit = None
     if draft.upload_sound:
         music = music_credit = audio = lengths = None
     else:
-        music, music_credit = music_for(record.get("market"))
-        audio, lengths = soundtrack(folder, draft.scenes, language)
+        audio, lengths, narration_credit = studio_audio.ensemble(folder, draft.scenes, language)
+        if not audio:
+            audio, lengths = soundtrack(folder, draft.scenes, language)
+        original_score = studio_audio.SCORE.is_file()
+        if original_score:
+            music, music_credit = studio_audio.SCORE, studio_audio.SCORE_CREDIT
+        else:
+            music, music_credit = music_for(record.get("market"))
     frame_names, playlist = [], []
-    credits = {}
+    credits = {narration_credit: None} if narration_credit else {}
     total_duration = 0.0
     for index, scene in enumerate(draft.scenes):
         duration = lengths[index] if lengths else max(3, min(9, len(scene.split()) / 2.3 + 1))
@@ -322,9 +331,14 @@ def render(record, draft):
         mix = []
         if music:
             credits[music_credit] = None
-            track += ["-stream_loop", "-1", "-i", str(music)]
+            track += ["-stream_loop", "-1"]
+            if original_score:
+                track += ["-ss", str(studio_audio.score_offset(record["id"], total_duration))]
+            track += ["-i", str(music)]
             fade = f"afade=t=out:st={max(0, total_duration - 0.65):.3f}:d=0.65"
-            if audio:
+            if original_score:
+                mix = studio_audio.score_mix(fade, bool(audio))
+            elif audio:
                 mix = ["-filter_complex",
                        f"[2:a]volume=0.18,{fade}[music];[1:a][music]amix=inputs=2:duration=first:normalize=0[mix]",
                        "-map", "0:v:0", "-map", "[mix]"]

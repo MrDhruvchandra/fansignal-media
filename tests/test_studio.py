@@ -129,6 +129,22 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(self.client.head(path, params={"expires": expires, "signature": signature}).status_code, 200)
         self.assertEqual(self.client.head(path, params={"expires": expires, "signature": "wrong"}).status_code, 404)
 
+    @unittest.skipUnless(creation.ffmpeg(), "FFmpeg is required for a video smoke test")
+    def test_upload_sound_bypasses_default_audio(self):
+        item = self.generate(format="vertical", brief="Show the finished result.")
+        self.wait_for(item["id"], lambda draft: draft["state"] == "review")
+        endpoint = f"/api/content/{item['id']}"
+        draft = self.client.get(endpoint).json()["draft"]
+        draft["upload_sound"] = "Track to add in the Shorts editor"
+        with patch.object(creation.studio_audio, "ensemble") as ensemble, \
+                patch.object(creation, "music_for") as catalog:
+            response = self.client.put(endpoint, json=draft)
+            self.assertEqual(response.status_code, 202, response.text)
+            result = self.wait_for(item["id"], lambda draft: draft["state"] in {"review", "failed"})
+            self.assertEqual(result["state"], "review", result)
+            ensemble.assert_not_called()
+            catalog.assert_not_called()
+
     def test_private_routes_reject_external_origin(self):
         self.assertEqual(self.client.get("/", headers={"host": "example.org"}).status_code, 403)
         self.assertEqual(self.client.post("/api/content", headers={"Origin": "https://example.org"}, json=EXAMPLE).status_code, 403)
