@@ -115,6 +115,28 @@ class StudioTests(unittest.TestCase):
         with patch.dict(os.environ, {"ENABLE_PUBLISHING": "1"}):
             self.assertIsNone(main.next_job())
 
+    def test_manual_youtube_schedule_respects_cooldown_and_keeps_later_dates(self):
+        item = self.generate(format="post")
+        self.wait_for(item["id"], lambda draft: draft["state"] == "review")
+        path = f"/api/content/{item['id']}"
+        self.client.post(path + "/approve", json=APPROVAL)
+        resume = "2035-01-01T00:00:00+00:00"
+        later = "2035-01-02T00:00:00+00:00"
+        with store.db() as conn:
+            conn.execute("UPDATE content SET format='vertical' WHERE id=?", (item["id"],))
+            conn.execute("INSERT INTO settings VALUES (?,?)", (main.YOUTUBE_RESUME_KEY, resume))
+            conn.execute("INSERT INTO settings VALUES ('paused','1')")
+        with patch.dict(os.environ, {"ENABLE_PUBLISHING": "1"}), \
+                patch.object(main, "connection_ready", return_value=True):
+            first = self.client.post(path + "/schedule", json={"platforms": ["youtube"]})
+            self.assertEqual(first.status_code, 202, first.text)
+            self.assertEqual(first.json()["deliveries"][0]["due_at"], resume)
+            self.assertEqual(first.json()["deliveries"][0]["error"], main.YOUTUBE_LIMIT_MESSAGE)
+            second = self.client.post(path + "/schedule", json={"platforms": ["youtube"], "due_at": later})
+            self.assertEqual(second.status_code, 202, second.text)
+            self.assertEqual(second.json()["deliveries"][0]["due_at"], later)
+            self.assertIsNone(second.json()["deliveries"][0]["error"])
+
     @unittest.skipUnless(creation.ffmpeg(), "FFmpeg is required for a video smoke test")
     def test_vertical_asset_and_signed_media(self):
         draft = self.generate(format="vertical", brief="Show the finished result.")
