@@ -70,7 +70,7 @@ def photos_for(title):
             credit = f"Photo: {row.credit} (reframed). {row.source_url} {row.license_url}"
             photos.append(Photo(path, row.label, credit))
     if photos:
-        return photos[:2]
+        return photos
     if re.search(r"\bMichael Jackson\b", title, re.IGNORECASE):
         credit = ("Photos: White House Photo Office, C21797-24A and C21807-30, "
                   f"courtesy Ronald Reagan Library (US public domain), reframed. {REAGAN_GALLERY}")

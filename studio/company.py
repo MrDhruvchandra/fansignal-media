@@ -12,11 +12,12 @@ from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 
 from . import paperclip, pop_history, product, retention
 from .config import MEDIA, cloud_limit, enabled, setting
+from .fresh_media import FreshPhotoUnavailable, SUBJECTS
 from .creation import StudioError, cloud_ready, render
 from .editorial_media import media_credits, photos_for
 from .models import Approval, Draft
 from .publishing import connection_ready, metrics, youtube_resume_at
-from .research import BEATS, MARKETS, evidence_library, gather
+from .research import BEATS, MARKETS, NEWS_DAYS, evidence_library, fresh_story, gather
 from .store import db, paused, reserve_cloud_call, timestamp
 
 
@@ -214,12 +215,42 @@ def research(job, data):
     return "Regional research saved." if signals else "Official sources and the historical reference library checked."
 
 
+def hold_outdated_editions(conn, now):
+    today = datetime.fromisoformat(now).date()
+    rows = conn.execute("""SELECT DISTINCT campaign.id, campaign.content_id, campaign.payload, campaign.format
+        FROM campaign JOIN content ON campaign.content_id=content.id
+        JOIN delivery ON delivery.content_id=content.id
+        WHERE campaign.daily_key IS NOT NULL AND content.state='approved' AND delivery.state='scheduled'
+        AND NOT EXISTS (SELECT 1 FROM campaign_event WHERE campaign_id=campaign.id AND detail=?)""",
+        (APPROVAL_EVENT,)).fetchall()
+    for row in rows:
+        source = json.loads(row["payload"]).get("source") or {}
+        if not fresh_story(source, today):
+            reason = f"The story lacks a verified official date within the last {NEWS_DAYS} days."
+        elif row["format"] == "vertical" and not (MEDIA / row["content_id"] / "visuals.json").is_file():
+            reason = "This video needs a new credited photo."
+        else:
+            continue
+        conn.execute("UPDATE content SET state='review',qa=NULL,approved_at=NULL,updated_at=? WHERE id=?",
+                     (now, row["content_id"]))
+        conn.execute("""UPDATE campaign SET state='waiting_approval',review_reason=?,next_at=?,
+            updated_at=?,board_sync='in_review' WHERE id=?""", (reason, now, now, row["id"]))
+        event(conn, row["id"], "editorial", reason)
+
+
 def strategy(job, data):
     candidates = data.pop("candidates", [])
-    if job["daily_key"] is not None and job["format"] == "vertical":
-        illustrated = {subject for subject in {item["subject"] for item in candidates} if photos_for(subject)}
-        candidates = [item for item in candidates if item["subject"] in illustrated]
+    if job["daily_key"] is not None:
+        today = datetime.fromisoformat(timestamp()).date()
+        candidates = [item for item in candidates if fresh_story(item, today)]
+        candidates.sort(key=lambda item: item["date"], reverse=True)
+        if job["format"] == "vertical":
+            candidates = [item for item in candidates if item["subject"] in SUBJECTS or photos_for(item["subject"])]
     with db() as conn:
+        if job["daily_key"] is not None:
+            used_urls = {row[0] for row in conn.execute("""SELECT value FROM content, json_each(content.sources)
+                WHERE content.state IN ('review','approved','company_rendering') AND value IS NOT NULL""")}
+            candidates = [item for item in candidates if item["url"] not in used_urls]
         used = {row[0] for row in conn.execute(
             "SELECT source_key FROM campaign WHERE id<>? AND source_key IS NOT NULL AND state<>'cancelled'", (job["id"],))}
         top_owned = conn.execute("""SELECT campaign.beat FROM campaign
@@ -251,7 +282,7 @@ def strategy(job, data):
     if target == "auto":
         target = tuple(MARKETS)[recent % len(MARKETS)]
 
-    if job["series"] or (job["daily_key"] and job["format"] == "vertical" and recent % 3 == 0):
+    if job["series"]:
         episode_id = next((key for key, episode in pop_history.EPISODES.items()
                            if key not in used and job["beat"] in {"auto", episode.beat}
                            and photos_for(episode.subject)), None)
@@ -275,7 +306,8 @@ def strategy(job, data):
         available = [item for item in matches if item["id"] not in used]
         matches = available or ([item for item in candidates if item["id"] not in used] if job["beat"] == "auto" else [])
         if not matches:
-            reason = "There is no unused verified story for this edition."
+            reason = (f"No unused official story from the last {NEWS_DAYS} days is available for this edition."
+                      if job["daily_key"] is not None else "There is no unused verified story for this edition.")
             if job["daily_key"] is None:
                 raise StudioError(reason)
             with db() as conn:
@@ -333,14 +365,23 @@ def supported_brief(prompt, source):
 def constrained_copy(source, language, tone, format):
     hook, context, closing = COPY[language][tone]
     title = f"{source['subject']} · {hook}"
+    headline = source.get("headline", "").removeprefix(source["subject"] + " - ")
+    if headline:
+        title = source["subject"] + " · " + headline
     fact = source[language]
-    scenes = [*textwrap.wrap(fact, width=105)]
-    if format == "vertical":
+    scenes = textwrap.wrap(fact, width=105)
+    if format == "vertical" and headline:
+        label = "Official video update" if language == "en" else "Nouvelle vidéo officielle"
+        channel = (f"Available on {source['subject']}'s official YouTube channel." if language == "en"
+                   else f"À voir sur la chaîne YouTube officielle de {source['subject']}.")
+        scenes = [f"{source['subject']} · {label}", *textwrap.wrap(headline, width=105), channel, closing]
+    elif format == "vertical":
         scenes = [hook, *scenes, context, closing][:6]
     label = COPY[language]["label"]
     caption = f"{fact}\n\n{closing}\n{label}\nSource: {source['url']}"[:1800]
     hashtag = "#" + re.sub(r"\W", "", source["subject"])[:30]
-    return Draft(title=title[:80], caption=caption, scenes=scenes, hashtags=[hashtag, "#FanHistory"])
+    return Draft(title=title[:80], caption=caption, scenes=scenes,
+                 hashtags=[hashtag, "#PopNews" if headline else "#FanHistory"])
 
 
 def writer(job, data):
@@ -412,6 +453,8 @@ def production(job, data):
         record = dict(conn.execute("SELECT * FROM content WHERE id=?", (content_id,)).fetchone())
     record.update({"voice_language": data["language"], "visual_style": job["beat"], "market": data["market"],
                    "series": job["series"]})
+    record.update({"subject": (data.get("source") or {}).get("subject"),
+                   "require_fresh": job["daily_key"] is not None})
     narration_ready = render(record, draft)
     if job["format"] == "vertical":
         return "Motion video rendered with narration." if narration_ready else "Motion video rendered with on-screen captions."
@@ -537,6 +580,15 @@ def execute(job):
     stage = job["stage"]
     try:
         detail = IMPLEMENTATIONS[stage](job, data)
+    except FreshPhotoUnavailable as error:
+        with db() as conn:
+            state = "skipped" if job["daily_key"] is not None else "blocked"
+            conn.execute("UPDATE campaign SET state=?,error=?,board_sync=?,updated_at=? WHERE id=?",
+                         (state, str(error), "done" if state == "skipped" else "blocked", timestamp(), job["id"]))
+            conn.execute("UPDATE content SET state='failed',error=?,updated_at=? WHERE id=? AND state='company_rendering'",
+                         (str(error), timestamp(), job["id"]))
+            event(conn, job["id"], stage, str(error))
+        return
     except Exception as error:
         if not isinstance(error, StudioError):
             LOG.exception("Company agent stage failed")

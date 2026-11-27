@@ -59,7 +59,12 @@ class CompanyTests(unittest.TestCase):
             identity = company.insert_campaign(
                 conn, company.Campaign(format="post", region="FR", beat="k-pop"),
                 "2026-01-01T00:00:00+00:00")
-        job = self.advance(identity, "waiting_connection")
+        recent = {"id": "bts-official", "beat": "k-pop", "subject": "BTS",
+                  "kind": "Official update", "date": store.timestamp()[:10],
+                  "url": "https://example.org/release", "en": "BTS announced a release.",
+                  "fr": "BTS a annoncé une sortie."}
+        with patch.object(company, "gather", return_value=([*evidence_library(), recent], [], [])):
+            job = self.advance(identity, "waiting_connection")
         self.assertEqual(job["issue_label"], "FAN-1")
         draft = self.client.get(f"/api/content/{job['content_id']}").json()
         self.assertEqual(draft["state"], "approved")
@@ -107,20 +112,44 @@ class CompanyTests(unittest.TestCase):
         self.assertEqual(draft["deliveries"], [])
         self.assertTrue(draft["sources"])
 
-    def test_series_in_scheduled_rotation_keeps_explicit_beat_and_rejects_invalid_requests(self):
+    def test_automatic_edition_skips_old_and_future_stories(self):
         self.assertEqual(self.client.post("/api/company/campaigns", json={
             "series": "pop-history", "format": "post",
         }).status_code, 422)
         with store.db() as conn:
             identity = company.insert_campaign(conn, company.Campaign(beat="k-pop"), "2026-01-01T00:00:00+00:00")
             job = dict(conn.execute("SELECT * FROM campaign WHERE id=?", (identity,)).fetchone())
-        facts = {"candidates": evidence_library()}
-        with patch.object(company, "photos_for", return_value=[object()]):
+        news = {"id": "bts-official", "beat": "k-pop", "subject": "BTS", "kind": "Official update"}
+        facts = {"candidates": [*evidence_library(), {**news, "date": "2025-12-01"},
+                                {**news, "date": "2026-01-05"}]}
+        with patch.object(company, "timestamp", return_value="2026-01-01T04:00:00+00:00"):
             company.strategy(job, facts)
-        self.assertEqual(facts["episode_id"], "pop-history-bts-hot100")
         with store.db() as conn:
-            saved = conn.execute("SELECT series, forced_review FROM campaign WHERE id=?", (identity,)).fetchone()
-        self.assertEqual(tuple(saved), ("pop-history", 0))
+            saved = conn.execute("SELECT state, source_key, series FROM campaign WHERE id=?", (identity,)).fetchone()
+        self.assertEqual(tuple(saved), ("skipped", None, None))
+
+    def test_stale_automatic_upload_returns_to_review(self):
+        now = "2026-01-11T00:00:00+00:00"
+        with store.db() as conn:
+            identity = company.insert_campaign(conn, company.Campaign(), "2026-01-01T00:00:00+00:00")
+            conn.execute("""INSERT INTO content
+                (id,brand,topic,format,provider,brief,sources,state,created_at,updated_at)
+                VALUES (?,'FanSignal','Test','vertical','company','Test','[]','approved',?,?)""",
+                (identity, now, now))
+            conn.execute("""UPDATE campaign SET content_id=?,state='waiting_delivery',
+                payload='{"source":{"kind":"Official update","date":"2026-01-01"}}' WHERE id=?""",
+                (identity, identity))
+            conn.execute("INSERT INTO delivery (content_id,platform,state,due_at,updated_at) VALUES (?,'youtube','scheduled',?,?)",
+                         (identity, now, now))
+            company.hold_outdated_editions(conn, now)
+            self.assertEqual(conn.execute("SELECT state FROM content WHERE id=?", (identity,)).fetchone()[0], "review")
+            self.assertEqual(conn.execute("SELECT state FROM campaign WHERE id=?", (identity,)).fetchone()[0], "waiting_approval")
+            self.assertEqual(conn.execute("SELECT state FROM delivery WHERE content_id=?", (identity,)).fetchone()[0], "scheduled")
+            # An explicit subsequent approval allows a historical upload once the operator has reviewed it.
+            conn.execute("UPDATE content SET state='approved' WHERE id=?", (identity,))
+            company.event(conn, identity, "editorial", company.APPROVAL_EVENT)
+            company.hold_outdated_editions(conn, now)
+            self.assertEqual(conn.execute("SELECT state FROM content WHERE id=?", (identity,)).fetchone()[0], "approved")
 
     def test_scheduled_editions_are_idempotent_per_two_hour_slot(self):
         controls = self.client.put("/api/company/controls", json={"daily": True, "mode": "autopilot"})

@@ -1,7 +1,7 @@
 import html
 import json
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from xml.etree import ElementTree
 
 import httpx
@@ -61,6 +61,7 @@ HISTORY = [
      "Midnights won Album of the Year at the 2024 Grammy Awards, Taylor Swift's fourth win in the category.",
      "Midnights a remporté le Grammy de l’album de l’année en 2024, le quatrième de Taylor Swift."),
 ]
+NEWS_DAYS = 10
 NAMESPACES = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
 
 
@@ -72,6 +73,7 @@ class Reference(BaseModel):
     en: str = Field(min_length=1, max_length=210)
     fr: str = Field(min_length=1, max_length=210)
     channel: str | None = Field(default=None, pattern=r"^UC[\w-]{22}$")
+    published_on: date | None = None
 
 
 def custom_references():
@@ -87,12 +89,24 @@ def evidence_library():
     starter = [{"id": key, "beat": beat, "subject": subject, "url": url, "en": english, "fr": french,
                 "kind": "History"} for key, beat, subject, url, english, french in HISTORY]
     custom = [{"id": "editorial-" + row.id, "beat": row.beat, "subject": row.subject, "url": str(row.url),
-               "en": row.en, "fr": row.fr, "kind": "History"} for row in custom_references()]
+               "en": row.en, "fr": row.fr, "kind": "Official update" if row.published_on else "History",
+               "date": row.published_on.isoformat() if row.published_on else None} for row in custom_references()]
     return list({row["id"]: row for row in (*starter, *custom)}.values())
 
 
+def fresh_story(item, today):
+    if item.get("kind") != "Official update" or not item.get("date"):
+        return False
+    try:
+        published = date.fromisoformat(item["date"])
+    except (TypeError, ValueError):
+        return False
+    return today - timedelta(days=NEWS_DAYS - 1) <= published <= today
+
+
 def official_updates(client):
-    cutoff = datetime.now(timezone.utc) - timedelta(days=10)
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=NEWS_DAYS)
     updates = []
     warnings = []
     coverage = {beat: dict(data["subjects"]) for beat, data in BEATS.items()}
@@ -113,14 +127,14 @@ def official_updates(client):
                     title = (entry.findtext("a:title", namespaces=NAMESPACES) or "").strip()
                     if not re.fullmatch(r"[\w-]{11}", video, re.ASCII) or not title or len(title) > 95:
                         continue
-                    if datetime.fromisoformat(published) < cutoff:
+                    if not cutoff <= datetime.fromisoformat(published) <= now:
                         continue
                     date = published[:10]
                     updates.append({"id": f"official-{video}", "beat": beat, "subject": subject,
                                     "url": f"https://www.youtube.com/watch?v={video}", "kind": "Official update",
                                     "en": f"{subject}'s official channel published “{title}” on {date}.",
                                     "fr": f"La chaîne officielle de {subject} a publié « {title} » le {date}.",
-                                    "date": date})
+                                    "date": date, "headline": title})
             except (httpx.HTTPError, ElementTree.ParseError, ValueError, TypeError):
                 warnings.append(f"Official upload feed unavailable for {subject}.")
     return updates, warnings
