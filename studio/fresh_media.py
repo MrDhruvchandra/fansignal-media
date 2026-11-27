@@ -16,6 +16,8 @@ COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 USER_AGENT = "FanSignalMedia/1.0 (https://www.youtube.com/@fansignalmedia)"
 SUBJECTS = {
     "Taylor Swift": "Q26876",
+    "Elton John": "Q2808",
+    "Robert Downey Jr": "Q165219",
     "Michael Jackson": "Q2831",
     "BTS": "Q13580495",
     "BLACKPINK": "Q23839597",

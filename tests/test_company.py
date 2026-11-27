@@ -71,7 +71,7 @@ class CompanyTests(unittest.TestCase):
         self.assertIn("Page de fans non officielle", draft["draft"]["caption"])
         self.assertEqual(self.client.get(draft["asset"]).status_code, 200)
         roles = [call.args[1]["stage"] for call in self.assignment.call_args_list]
-        self.assertEqual(roles, list(company.STAGES)[:6])
+        self.assertEqual(roles, list(company.STAGES)[:-1])
 
     def test_manual_review_resumes_distribution(self):
         response = self.client.post("/api/company/campaigns", json={
@@ -119,14 +119,46 @@ class CompanyTests(unittest.TestCase):
         with store.db() as conn:
             identity = company.insert_campaign(conn, company.Campaign(beat="k-pop"), "2026-01-01T00:00:00+00:00")
             job = dict(conn.execute("SELECT * FROM campaign WHERE id=?", (identity,)).fetchone())
-        news = {"id": "bts-official", "beat": "k-pop", "subject": "BTS", "kind": "Official update"}
+        news = {"id": "bts-official", "beat": "k-pop", "subject": "BTS",
+                "kind": "Official update", "url": "https://example.org/bts"}
         facts = {"candidates": [*evidence_library(), {**news, "date": "2025-12-01"},
                                 {**news, "date": "2026-01-05"}]}
         with patch.object(company, "timestamp", return_value="2026-01-01T04:00:00+00:00"):
+            facts["candidates"] = [item for item in facts["candidates"] if item["kind"] != "History"]
             company.strategy(job, facts)
+            company.product_manager(job, facts)
         with store.db() as conn:
             saved = conn.execute("SELECT state, source_key, series FROM campaign WHERE id=?", (identity,)).fetchone()
         self.assertEqual(tuple(saved), ("skipped", None, None))
+
+    def test_product_manager_uses_manual_post_views_for_history_and_rotates_marvel(self):
+        with store.db() as conn:
+            identity = company.insert_campaign(conn, company.Campaign(beat="celebrity"), "2026-11-27T00:00:00+00:00")
+            for content_id, title, views in (("mj", "Michael Jackson · Time capsule", 1100), ("elton", "Elton John · Archive", 1800)):
+                now = store.timestamp()
+                conn.execute("""INSERT INTO content (id,brand,topic,format,provider,brief,sources,state,created_at,updated_at)
+                    VALUES (?,'FanSignal',?,'vertical','template','Test','[]','approved',?,?)""", (content_id,title,now,now))
+                conn.execute("""INSERT INTO delivery (content_id,platform,state,due_at,updated_at,views,measured_at)
+                    VALUES (?,'youtube','published',?,?,?,?)""", (content_id,now,now,views,now))
+            job = dict(conn.execute("SELECT * FROM campaign WHERE id=?", (identity,)).fetchone())
+        ideas = [item for item in evidence_library() if item["id"] in {
+            "mj-bad-five-number-ones", "elton-first-solo-uk-number-one", "marvel-doomsday-ticketing",
+        }]
+        data = {"market": "US", "language": "en", "fallback_candidates": ideas}
+        with patch.object(company, "timestamp", return_value="2026-11-27T00:00:00+00:00"):
+            company.product_manager(job, data)
+        self.assertEqual(data["source"]["id"], "elton-first-solo-uk-number-one")
+        self.assertEqual(data["product"]["kind"], "history")
+        self.assertEqual(data["product"]["best_previous_subject_views"], 1800)
+        with store.db() as conn:
+            for hour in ("02", "04"):
+                previous = company.insert_campaign(conn, company.Campaign(), f"2026-11-26T{hour}:00:00+00:00")
+                conn.execute("""UPDATE campaign SET payload='{"product":{"kind":"history"}}' WHERE id=?""", (previous,))
+        data = {"market": "US", "language": "en", "fallback_candidates": ideas}
+        with patch.object(company, "timestamp", return_value="2026-11-27T00:00:00+00:00"):
+            company.product_manager(job, data)
+        self.assertEqual(data["source"]["id"], "marvel-doomsday-ticketing")
+        self.assertEqual(data["product"]["kind"], "marvel")
 
     def test_declining_a_held_draft_cancels_pending_uploads(self):
         identity = self.client.post("/api/company/campaigns", json={
