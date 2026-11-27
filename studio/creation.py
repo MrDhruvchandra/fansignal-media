@@ -309,6 +309,8 @@ def render_video(record, draft, folder, photos, binary, language, style):
         audio, lengths, narration_credit = studio_audio.ensemble(folder, draft.scenes, language)
         if not audio:
             audio, lengths = soundtrack(folder, draft.scenes, language)
+        if not audio and studio_audio.language_code(language) == "fr":
+            raise StudioError("French voice-over could not be generated. Retry when a French narrator is available.")
         original_score = studio_audio.SCORE.is_file()
         if original_score:
             music, music_credit = studio_audio.SCORE, studio_audio.SCORE_CREDIT

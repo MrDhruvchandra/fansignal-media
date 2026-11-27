@@ -115,6 +115,16 @@ class StudioTests(unittest.TestCase):
         with patch.dict(os.environ, {"ENABLE_PUBLISHING": "1"}):
             self.assertIsNone(main.next_job())
 
+    def test_french_video_requires_narration(self):
+        draft = creation.Draft(title="Un fait culturel", caption="En français.",
+                               scenes=["Une scène en français."], hashtags=[])
+        record = {"id": "fr-test", "format": "vertical", "brand": "FanSignal", "voice_language": "fr-FR"}
+        with patch.object(creation, "ffmpeg", return_value="ffmpeg"), \
+                patch.object(creation.studio_audio, "ensemble", return_value=(None, None, None)), \
+                patch.object(creation, "soundtrack", return_value=(None, None)):
+            with self.assertRaisesRegex(creation.StudioError, "French voice-over could not be generated"):
+                creation.render(record, draft)
+
     @unittest.skipUnless(creation.ffmpeg(), "FFmpeg is required for a video smoke test")
     def test_vertical_asset_and_signed_media(self):
         draft = self.generate(format="vertical", brief="Show the finished result.")

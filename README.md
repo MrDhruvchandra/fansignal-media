@@ -2,7 +2,7 @@
 
 A Paperclip-run fan media company that researches short-form video, creates original Shorts, Reels and Instagram image posts, and publishes eligible work automatically. The dashboard shows agent assignments, research results, every generated post, platform delivery status, and an inbox for approval requests.
 
-The company starts with Michael Jackson fan history, K-pop, and celebrity coverage, with verified reference material for Michael Jackson, BTS, BLACKPINK and Taylor Swift. Its target markets are the United States, United Kingdom, Australia, France and Canada. Daily editions rotate the target market. The France edition uses French copy and a French voice when one is available.
+The company starts with Michael Jackson fan history, K-pop, and celebrity coverage, with verified reference material for Michael Jackson, BTS, BLACKPINK and Taylor Swift. Its target markets are the United States, United Kingdom, Australia, France and Canada. Daily editions rotate the target market. The France edition uses French copy and narration.
 
 ## Run locally
 
@@ -83,7 +83,7 @@ Run `python -m studio.editorial_media` to install the starter Michael Jackson ph
 
 For other subjects, save licensed photos in `editorial-assets/` in the data directory and add entries to `photo-library.json`. Each entry needs `subject`, `file`, an on-screen `label` with the event or year, `credit`, `source_url` and `license_url`. The renderer selects up to four unused, credited photos for Shorts and Reels with a known subject. For supported subjects it can find additional archive photos on Wikimedia Commons with CC BY or CC0 licenses. It labels archives on screen, preserves the creator and license credits, and recognizes previous uses even if the image was resized.
 
-The default English audio uses the local Kokoro-82M voices George, Heart, Puck, and Bella. A new installation can enable the ensemble by placing `kokoro-v1.0.onnx` and `voices-v1.0.bin` in `models/kokoro/` under the studio data directory and installing `kokoro-onnx==0.6.0` into its `packages/` subdirectory with `pip install --target`. Place the approved instrumental at `music/fansignal-soft-piano.wav`. The renderer chooses a passage for each draft and lowers the score while a narrator speaks. French drafts use the existing locale-specific narrator. The local data directory holds the audio assets across app restarts.
+The default English audio uses the local Kokoro-82M voices George, Heart, Puck, and Bella. A new installation can enable the ensemble by placing `kokoro-v1.0.onnx` and `voices-v1.0.bin` in `models/kokoro/` under the studio data directory and installing `kokoro-onnx==0.6.0` into its `packages/` subdirectory with `pip install --target`. Place the approved instrumental at `music/fansignal-soft-piano.wav`. The renderer chooses a passage for each draft and lowers the score while a narrator speaks. French drafts use Kokoro-82M’s Siwis voice and require successful narration unless the draft specifies audio to add during upload. The local data directory holds the audio assets across app restarts.
 
 For catalog music used when the original score is unavailable, save licensed audio in `music/` in the data directory and add entries to `music-library.json` with `file`, `credit` and `license_url`. Use `regions` to limit a track to markets such as `["US", "GB"]`. When a licensed track is trending, add `trend_url` and `trending_until` in YYYY-MM-DD format to prioritize it while the trend is current.
 

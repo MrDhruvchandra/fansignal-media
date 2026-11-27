@@ -21,13 +21,22 @@ ENGLISH_CAST = (
     ("am_puck", "en-us", 1.02, "Puck"),
     ("af_bella", "en-us", 1.00, "Bella"),
 )
+NARRATORS = {
+    "en": ENGLISH_CAST,
+    "fr": (("ff_siwis", "fr-fr", 0.98, "Siwis"),),
+}
 SAMPLE_RATE = 24000
 logger = logging.getLogger(__name__)
 
 
+def language_code(language):
+    return (language or "en").lower().replace("_", "-").split("-")[0]
+
+
 def ensemble(folder, scenes, language):
-    locale = (language or "en").lower().replace("_", "-").split("-")[0]
-    if locale != "en" or not scenes or not (MODEL.is_file() and VOICES.is_file()):
+    locale = language_code(language)
+    cast = NARRATORS.get(locale)
+    if not cast or not scenes or not (MODEL.is_file() and VOICES.is_file()):
         return None, None, None
     output = folder / "narration.wav"
     env = os.environ.copy()
@@ -37,7 +46,7 @@ def ensemble(folder, scenes, language):
     try:
         result = subprocess.run(
             [sys.executable, "-X", "utf8", "-B", "-m", "studio.audio"],
-            input=json.dumps({"output": str(output.resolve()), "scenes": scenes}),
+            input=json.dumps({"output": str(output.resolve()), "scenes": scenes, "language": locale}),
             cwd=ROOT, env=env, text=True, encoding="utf-8", capture_output=True, timeout=150,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -50,8 +59,9 @@ def ensemble(folder, scenes, language):
         output.unlink(missing_ok=True)
         logger.warning("Kokoro narration failed (%s). Using the standard narrator.", type(error).__name__)
         return None, None, None
-    names = ", ".join(voice[3] for voice in ENGLISH_CAST[:len(scenes)])
-    return output, lengths, f"Narration: Kokoro-82M stock synthetic voices ({names})."
+    names = ", ".join(voice[3] for voice in cast[:len(scenes)])
+    description = "French stock synthetic voice" if locale == "fr" else "stock synthetic voices"
+    return output, lengths, f"Narration: Kokoro-82M {description} ({names})."
 
 
 def score_offset(content_id, duration):
@@ -78,7 +88,7 @@ def score_mix(fade, has_narration):
     ]
 
 
-def synthesize(output, scenes):
+def synthesize(output, scenes, language="en"):
     import numpy as np
     import onnxruntime as ort
     from kokoro_onnx import Kokoro
@@ -89,7 +99,7 @@ def synthesize(output, scenes):
     options.add_session_config_entry("session.intra_op.allow_spinning", "0")
     session = ort.InferenceSession(str(MODEL), sess_options=options, providers=["CPUExecutionProvider"])
     narrator = Kokoro.from_session(session, str(VOICES))
-    cast = islice(cycle(ENGLISH_CAST), len(scenes))
+    cast = islice(cycle(NARRATORS[language]), len(scenes))
 
     def record_scene(scene, voice):
         name, locale, speed, _ = voice
@@ -113,4 +123,4 @@ def synthesize(output, scenes):
 
 if __name__ == "__main__":
     request = json.load(sys.stdin)
-    print(json.dumps(synthesize(request["output"], request["scenes"])))
+    print(json.dumps(synthesize(request["output"], request["scenes"], request["language"])))
