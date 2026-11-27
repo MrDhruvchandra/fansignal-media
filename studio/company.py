@@ -756,6 +756,8 @@ def reject(content_id):
             return False
         now = timestamp()
         conn.execute("UPDATE content SET state='rejected',updated_at=? WHERE id=?", (now, content_id))
+        conn.execute("UPDATE delivery SET state='cancelled',error=NULL,updated_at=? WHERE content_id=? AND state='scheduled'",
+                     (now, content_id))
         conn.execute("UPDATE campaign SET state='cancelled',board_sync='cancelled',updated_at=? WHERE id=?", (now, row["id"]))
         event(conn, row["id"], "editorial", "Dashboard declined publication.")
         return True

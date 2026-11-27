@@ -128,6 +128,29 @@ class CompanyTests(unittest.TestCase):
             saved = conn.execute("SELECT state, source_key, series FROM campaign WHERE id=?", (identity,)).fetchone()
         self.assertEqual(tuple(saved), ("skipped", None, None))
 
+    def test_declining_a_held_draft_cancels_pending_uploads(self):
+        identity = self.client.post("/api/company/campaigns", json={
+            "format": "post", "prompt": "Make a Reel about Michael Jackson Thriller",
+        }).json()["id"]
+        self.advance(identity, "waiting_approval")
+        now = store.timestamp()
+        with store.db() as conn:
+            conn.execute("""INSERT INTO delivery (content_id,platform,state,due_at,updated_at,error)
+                VALUES (?,'youtube','scheduled',?,?,'Previous limit')""", (identity, now, now))
+            conn.execute("""INSERT INTO delivery (content_id,platform,state,due_at,updated_at,remote_id)
+                VALUES (?,'instagram','published',?,?,'existing-post')""", (identity, now, now))
+        endpoint = f"/api/content/{identity}"
+        response = self.client.post(endpoint + "/reject")
+        self.assertEqual(response.status_code, 200, response.text)
+        item = self.client.get(endpoint).json()
+        self.assertEqual(item["state"], "rejected")
+        self.assertEqual(item["campaign"]["state"], "cancelled")
+        deliveries = {row["platform"]: row for row in item["deliveries"]}
+        self.assertEqual(deliveries["youtube"]["state"], "cancelled")
+        self.assertIsNone(deliveries["youtube"]["error"])
+        self.assertEqual(deliveries["instagram"]["state"], "published")
+        self.assertEqual(deliveries["instagram"]["remote_id"], "existing-post")
+
     def test_stale_automatic_upload_returns_to_review(self):
         now = "2026-01-11T00:00:00+00:00"
         with store.db() as conn:

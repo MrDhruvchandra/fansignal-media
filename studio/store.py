@@ -54,6 +54,9 @@ def initialize():
         if "permalink" not in columns:
             conn.execute("ALTER TABLE delivery ADD COLUMN permalink TEXT")
         conn.execute("UPDATE content SET state='queued' WHERE state='generating'")
+        conn.execute("""UPDATE delivery SET state='cancelled',error=NULL,updated_at=?
+            WHERE state='scheduled' AND content_id IN (SELECT id FROM content WHERE state='rejected')""",
+            (timestamp(),))
         conn.execute(
             "UPDATE delivery SET state='uncertain', error=? WHERE state='publishing'",
             ("Studio stopped during publishing. Check the platform before attempting a new upload.",),
