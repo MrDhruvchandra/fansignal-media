@@ -131,7 +131,7 @@ class CompanyTests(unittest.TestCase):
             conn.execute("INSERT INTO settings VALUES ('paused','1')")
         with patch.dict(os.environ, {"ENABLE_PUBLISHING": "1"}), \
                 patch.object(company, "connection_ready", side_effect=lambda platform: platform == "youtube"):
-            for hour in (0, 2, 4):
+            for hour in (0, 2, 4, 6):
                 slot = f"2034-12-31T{hour:02}:00:00+00:00"
                 with store.db() as conn:
                     identity = company.insert_campaign(conn, company.Campaign(), slot)
@@ -142,9 +142,15 @@ class CompanyTests(unittest.TestCase):
                         (identity, now, now, approved))
                     conn.execute("UPDATE campaign SET content_id=? WHERE id=?", (identity, identity))
                 company.publishing({"id": identity, "content_id": identity, "daily_key": slot, "format": "vertical"}, {})
-                identities.append(identity)
+                if hour == 0:
+                    held = identity
+                    with store.db() as conn:
+                        conn.execute("UPDATE content SET state='review' WHERE id=?", (held,))
+                else:
+                    identities.append(identity)
         with store.db() as conn:
-            rows = conn.execute("SELECT content_id,due_at FROM delivery ORDER BY due_at").fetchall()
+            rows = conn.execute("SELECT content_id,due_at FROM delivery WHERE content_id<>? ORDER BY due_at",
+                                (held,)).fetchall()
             record = conn.execute("SELECT * FROM content WHERE id=?", (identities[0],)).fetchone()
         self.assertEqual([tuple(row) for row in rows], list(zip(identities, [
             resume, "2035-01-01T02:00:00+00:00", "2035-01-01T04:00:00+00:00",
@@ -153,7 +159,9 @@ class CompanyTests(unittest.TestCase):
                 patch.object(main, "timestamp", return_value="2035-01-01T00:05:00+00:00"):
             main.run_delivery(record, "youtube")
         with store.db() as conn:
-            remaining = conn.execute("SELECT due_at FROM delivery WHERE state='scheduled' ORDER BY due_at").fetchall()
+            remaining = conn.execute("SELECT due_at FROM delivery WHERE state='scheduled' AND content_id<>? ORDER BY due_at",
+                                     (held,)).fetchall()
+            self.assertEqual(conn.execute("SELECT due_at FROM delivery WHERE content_id=?", (held,)).fetchone()[0], resume)
         self.assertEqual([row[0] for row in remaining], ["2035-01-01T02:05:00+00:00", "2035-01-01T04:05:00+00:00"])
 
     def test_scheduled_editions_are_idempotent_per_two_hour_slot(self):

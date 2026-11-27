@@ -41,7 +41,8 @@ def pace_youtube_queue(conn, earliest, interval):
         available = max(available, datetime.fromisoformat(last) + interval)
     waiting = conn.execute("""SELECT delivery.content_id, delivery.due_at FROM delivery
         JOIN campaign ON campaign.content_id=delivery.content_id
-        WHERE delivery.platform='youtube' AND delivery.state='scheduled'
+        JOIN content ON content.id=delivery.content_id
+        WHERE content.state='approved' AND delivery.platform='youtube' AND delivery.state='scheduled'
         AND campaign.daily_key IS NOT NULL ORDER BY delivery.rowid""").fetchall()
     for content_id, due in waiting:
         requested = datetime.fromisoformat(due)
