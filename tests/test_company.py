@@ -36,7 +36,7 @@ class CompanyTests(unittest.TestCase):
 
     def wake(self, config, job):
         stage = job["stage"]
-        payload = {"agentId": config["agents"][stage], "runId": f"{job['id']}-{stage}-{job['attempts']}",
+        payload = {"agentId": config["agents"][stage], "runId": company.paperclip.assignment_key(job),
                    "context": {"taskId": job["issue_id"]}}
         self.assertEqual(self.client.post(f"/api/company/agents/{stage}", json=payload).status_code, 401)
         auth = {"Authorization": "Bearer " + config["secret"]}
@@ -45,8 +45,8 @@ class CompanyTests(unittest.TestCase):
         self.assertEqual(self.client.post(f"/api/company/agents/{stage}", json=payload,
                                          headers=auth).json(), {"accepted": False})
 
-    def advance(self, identity, state):
-        for _ in range(20):
+    def advance(self, identity, state, ticks=20):
+        for _ in range(ticks):
             company.tick(self.config)
             status = self.client.get("/api/studio").json()
             row = next(row for row in status["company"]["campaigns"] if row["id"] == identity)
@@ -111,6 +111,61 @@ class CompanyTests(unittest.TestCase):
         self.assertIn(pop_history.FRENCH_NAME, draft["draft"]["caption"])
         self.assertEqual(draft["deliveries"], [])
         self.assertTrue(draft["sources"])
+
+    def test_scheduled_short_replaces_story_when_fresh_photos_are_unavailable(self):
+        with store.db() as conn:
+            identity = company.insert_campaign(conn, company.Campaign(region="FR", beat="celebrity"),
+                                               "2026-11-27T09:30:00+00:00")
+        recent = {
+            "id": "elton-news", "beat": "celebrity", "subject": "Elton John",
+            "kind": "Official update", "date": store.timestamp()[:10],
+            "url": "https://example.org/elton", "en": "Elton John released a concert recording.",
+            "fr": "Elton John a publié un enregistrement de concert.",
+        }
+        archive = next(item for item in evidence_library() if item["id"] == "mj-bad-five-number-ones")
+        rendered = []
+
+        def render(record, _draft):
+            rendered.append(record["subject"])
+            self.assertTrue(record["require_fresh"])
+            self.assertEqual(record["voice_language"], "fr")
+            if record["subject"] == "Elton John":
+                raise company.FreshPhotoUnavailable("No unused, credited photo was available for this story.")
+            folder = company.MEDIA / record["id"]
+            folder.mkdir(exist_ok=True)
+            (folder / "short.mp4").write_bytes(bytes(2048))
+            return True
+
+        evidence = [recent, {**recent, "id": "elton-second-story", "url": "https://example.org/elton-2"}, archive]
+        with patch.object(company, "gather", return_value=(evidence, [], [])), \
+                patch.object(company, "render", side_effect=render), \
+                patch.object(company, "media_credits", return_value=["Photo: New licensed photo"]):
+            job = self.advance(identity, "waiting_connection", ticks=35)
+
+        self.assertEqual(rendered, ["Elton John", "Michael Jackson"])
+        self.assertEqual(job["content_id"], identity)
+        self.assertEqual(job["region"], "FR")
+        draft = self.client.get(f"/api/content/{identity}").json()
+        self.assertEqual(draft["sources"], [archive["url"]])
+        self.assertEqual(draft["state"], "approved")
+        self.assertIsNone(draft["error"])
+        with store.db() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM content").fetchone()[0], 1)
+
+    def test_scheduled_short_stops_after_bounded_photo_replacements(self):
+        with store.db() as conn:
+            identity = company.insert_campaign(conn, company.Campaign(beat="celebrity"),
+                                               "2026-11-27T09:30:00+00:00")
+        evidence = [{"id": f"story-{index}", "beat": "celebrity", "subject": subject,
+                     "kind": "History", "url": f"https://example.org/{index}",
+                     "en": "Verified archive fact.", "fr": "Fait d’archives vérifié."}
+                    for index, subject in enumerate(("Elton John", "Michael Jackson", "Taylor Swift", "BTS"))]
+        with patch.object(company, "gather", return_value=(evidence, [], [])), \
+                patch.object(company, "render", side_effect=company.FreshPhotoUnavailable("No photo.")) as render:
+            job = self.advance(identity, "skipped", ticks=45)
+        self.assertEqual(render.call_count, 3)
+        self.assertIn("after trying alternate stories", job["error"])
+        self.assertEqual(self.client.get(f"/api/content/{identity}").json()["deliveries"], [])
 
     def test_automatic_edition_skips_old_and_future_stories(self):
         self.assertEqual(self.client.post("/api/company/campaigns", json={

@@ -169,13 +169,19 @@ def prepare_issue(config, job):
     return issue["id"], issue.get("identifier") or issue["id"]
 
 
+def assignment_key(job):
+    key = f"fansignal-{job['id']}-{job['stage']}-{job['attempts']}"
+    round_number = len(json.loads(job["payload"]).get("photo_failures", []))
+    return f"{key}-photo-{round_number}" if round_number else key
+
+
 def assign(config, job):
     agent = config["agents"][job["stage"]]
     request("PATCH", f"/issues/{job['issue_id']}", json={"status": "todo", "assigneeAgentId": agent})
     request("POST", f"/agents/{agent}/wakeup", json={
         "source": "on_demand", "triggerDetail": "system",
         "payload": {"issueId": job["issue_id"]}, "reason": "FanSignal editorial assignment",
-        "idempotencyKey": f"fansignal-{job['id']}-{job['stage']}-{job['attempts']}",
+        "idempotencyKey": assignment_key(job),
     })
 
 

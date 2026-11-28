@@ -24,6 +24,7 @@ from .store import db, paused, reserve_cloud_call, timestamp
 LOG = logging.getLogger(__name__)
 STAGES = tuple(paperclip.STAGES)
 RESEARCH_INTERVAL = timedelta(hours=2)
+MAX_PHOTO_REPLACEMENTS = 2
 APPROVAL_EVENT = "Approval received from the dashboard."
 REGION = Literal["auto", "US", "GB", "AU", "FR", "CA"]
 BEAT = Literal["auto", "michael-jackson", "k-pop", "celebrity", "marvel"]
@@ -199,6 +200,8 @@ def match_subject(job):
 
 
 def research(job, data):
+    if job["daily_key"] is not None:
+        data.setdefault("programming_beat", job["beat"])
     inferred, subject = match_subject(job)
     beat = inferred or (None if job["beat"] == "auto" else job["beat"])
     evidence, signals, warnings = gather(beat, include_feeds=setting("COMPANY_OFFICIAL_FEEDS", "1") == "1")
@@ -240,12 +243,21 @@ def hold_outdated_editions(conn, now):
         event(conn, row["id"], "editorial", reason)
 
 
+def photo_subject(source):
+    return source.get("image_subject") or source.get("subject")
+
+
 def strategy(job, data):
     candidates = data.pop("candidates", [])
+    photo_failures = data.get("photo_failures", [])
+    failed_keys = {item["id"] for item in photo_failures}
+    failed_urls = {item["url"] for item in photo_failures}
+    failed_subjects = {item["subject"] for item in photo_failures}
     if job["daily_key"] is not None and job["format"] == "vertical":
         candidates = [item for item in candidates
-                      if (item.get("image_subject") or item["subject"]) in SUBJECTS
-                      or photos_for(item.get("image_subject") or item["subject"])]
+                      if item["id"] not in failed_keys and item["url"] not in failed_urls
+                      and photo_subject(item) not in failed_subjects
+                      and (photo_subject(item) in SUBJECTS or photos_for(photo_subject(item)))]
     with db() as conn:
         if job["daily_key"] is not None:
             used_urls = {row[0] for row in conn.execute("""SELECT value FROM content, json_each(content.sources)
@@ -284,18 +296,22 @@ def strategy(job, data):
 
     if job["series"]:
         episode_id = next((key for key, episode in pop_history.EPISODES.items()
-                           if key not in used and job["beat"] in {"auto", episode.beat}
+                           if key not in used and key not in failed_keys and episode.subject not in failed_subjects
+                           and episode.sources[0] not in failed_urls and job["beat"] in {"auto", episode.beat}
                            and photos_for(episode.subject)), None)
         if episode_id:
             episode = pop_history.EPISODES[episode_id]
             data.update({"episode_id": episode_id, "market": target, "language": MARKETS[target][2],
-                         "program": pop_history.NAME, "source": {"url": episode.sources[0]}})
+                         "program": pop_history.NAME,
+                         "source": {"url": episode.sources[0], "subject": episode.subject}})
             with db() as conn:
                 conn.execute("UPDATE campaign SET region=?, beat=?, source_key=?, series=? WHERE id=?",
                              (target, episode.beat, episode_id, pop_history.SERIES, job["id"]))
             return f"Selected a {pop_history.NAME} episode for {MARKETS[target][0]}."
-        if job["series"]:
+        if not photo_failures:
             raise StudioError("No unused Pop History script with a credited photo is available.")
+        with db() as conn:
+            conn.execute("UPDATE campaign SET series=NULL WHERE id=?", (job["id"],))
 
     regional = next((row["beat"] for row in signals if row["region"] == target), None)
     proven = top_owned[0] if top_owned else None
@@ -386,7 +402,9 @@ def product_manager(job, data):
             elif history:
                 source, treatment = max(history, key=rank), "history"
             else:
-                reason = "No unused verified news, historical fact, or Marvel update was available."
+                reason = ("No other verified story with a different photo subject was available."
+                          if data.get("photo_failures") else
+                          "No unused verified news, historical fact, or Marvel update was available.")
                 conn.execute("UPDATE campaign SET state='skipped',error=?,board_sync='done' WHERE id=?",
                              (reason, job["id"]))
                 return reason
@@ -514,9 +532,13 @@ def production(job, data):
     name = setting("COMPANY_NAME", "FanSignal Media")
     with db() as conn:
         now = timestamp()
-        conn.execute("""INSERT OR IGNORE INTO content
+        conn.execute("""INSERT INTO content
            (id, brand, topic, format, provider, brief, sources, state, created_at, updated_at, draft, model)
-           VALUES (?,?,?,?,'company',?,?,'company_rendering',?,?,?,?)""",
+           VALUES (?,?,?,?,'company',?,?,'company_rendering',?,?,?,?)
+           ON CONFLICT(id) DO UPDATE SET topic=excluded.topic, sources=excluded.sources,
+               state=excluded.state, updated_at=excluded.updated_at, draft=excluded.draft,
+               model=excluded.model, error=NULL
+           WHERE content.provider='company' AND content.state IN ('failed','company_rendering')""",
            (content_id, name, draft.title, job["format"], job["prompt"] or "Daily edition",
             json.dumps(data["source_urls"]), now, now, draft.model_dump_json(), data["model"]))
         conn.execute("UPDATE campaign SET content_id=? WHERE id=?", (content_id, job["id"]))
@@ -524,7 +546,7 @@ def production(job, data):
     record.update({"voice_language": data["language"], "visual_style": job["beat"], "market": data["market"],
                    "series": job["series"]})
     source = data.get("source") or {}
-    record.update({"subject": source.get("image_subject") or source.get("subject"),
+    record.update({"subject": photo_subject(source),
                    "require_fresh": job["daily_key"] is not None})
     narration_ready = render(record, draft)
     if job["format"] == "vertical":
@@ -647,6 +669,22 @@ def transition(conn, job, stage):
                     board_sync=NULL,error=NULL WHERE id=?""", (stage, now, now, job["id"]))
 
 
+def queue_photo_replacement(conn, job, data):
+    failures = data.get("photo_failures", [])
+    if job["daily_key"] is None or len(failures) >= MAX_PHOTO_REPLACEMENTS:
+        return False
+    source = data.get("source") or {}
+    failures = [*failures, {"id": job["source_key"], "url": source.get("url"),
+                            "subject": photo_subject(source)}]
+    beat = data.get("programming_beat") or current_controls(conn)["beat"]
+    restart = {"programming_beat": beat, "photo_failures": failures}
+    conn.execute("UPDATE campaign SET beat=?,source_key=NULL,payload=? WHERE id=?",
+                 (beat, json.dumps(restart), job["id"]))
+    transition(conn, job, "research")
+    event(conn, job["id"], "production", "No unused credited photo. Researching a different story for this slot.")
+    return True
+
+
 def execute(job):
     data = json.loads(job["payload"])
     stage = job["stage"]
@@ -654,11 +692,15 @@ def execute(job):
         detail = IMPLEMENTATIONS[stage](job, data)
     except FreshPhotoUnavailable as error:
         with db() as conn:
-            state = "skipped" if job["daily_key"] is not None else "blocked"
-            conn.execute("UPDATE campaign SET state=?,error=?,board_sync=?,updated_at=? WHERE id=?",
-                         (state, str(error), "done" if state == "skipped" else "blocked", timestamp(), job["id"]))
             conn.execute("UPDATE content SET state='failed',error=?,updated_at=? WHERE id=? AND state='company_rendering'",
-                         (str(error), timestamp(), job["id"]))
+                         (str(error), timestamp(), job["content_id"] or job["id"]))
+            if queue_photo_replacement(conn, job, data):
+                return
+            state = "skipped" if job["daily_key"] is not None else "blocked"
+            reason = ("No unused, credited photo was available after trying alternate stories."
+                      if state == "skipped" else str(error))
+            conn.execute("UPDATE campaign SET state=?,error=?,board_sync=?,updated_at=? WHERE id=?",
+                         (state, reason, "done" if state == "skipped" else "blocked", timestamp(), job["id"]))
             event(conn, job["id"], stage, str(error))
         return
     except Exception as error:
