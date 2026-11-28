@@ -1,6 +1,7 @@
 import hashlib
 import html
 import json
+import logging
 import re
 from contextlib import contextmanager
 from io import BytesIO
@@ -20,13 +21,25 @@ SUBJECTS = {
     "Robert Downey Jr": "Q165219",
     "Michael Jackson": "Q2831",
     "BTS": "Q13580495",
-    "BLACKPINK": "Q23839597",
+    "BLACKPINK": "Q25056945",
+    "Ella Fitzgerald": "Q1768",
+    "Frank Sinatra": "Q40912",
+    "Meryl Streep": "Q873",
+    "Michael J. Fox": "Q395274",
+    "Ray Charles": "Q544387",
+    "Steven Spielberg": "Q8877",
+    "Tom Cruise": "Q37079",
 }
 LICENSE = re.compile(r"https://creativecommons\.org/(?:licenses/by/(?:2\.0|2\.5|3\.0|4\.0)|publicdomain/zero/1\.0)/?")
 IMAGE_HOSTS = {"upload.wikimedia.org", "thumb.wikimedia.org"}
+NON_PHOTO_TITLES = re.compile(
+    r"\b(with|and|poster|cover|logo|wax|statue|album|drawing|fan|fans|fan art|"
+    r"impersonator|lookalike|collage|crop|cropped)\b", re.I)
+COMMONS_SEARCH_PAGES = 4
 PHOTO_LIMIT = 5 * 1024 * 1024
 PHOTO_LOCK = Lock()
 RESERVED = {}
+LOG = logging.getLogger(__name__)
 
 
 class FreshPhotoUnavailable(RuntimeError):
@@ -38,41 +51,64 @@ def text_value(metadata, name):
     return " ".join(html.unescape(re.sub(r"<[^>]*>", " ", value)).split())
 
 
+def name_words(value):
+    return " ".join(re.findall(r"[^\W_]+", value.casefold()))
+
+
 def commons_candidates(subject, client):
-    response = client.get(COMMONS_API, params={
+    params = {
         "action": "query", "generator": "search",
-        "gsrsearch": f'haswbstatement:P180={SUBJECTS[subject]} intitle:"{subject}" filetype:bitmap',
-        "gsrnamespace": 6, "gsrlimit": 24, "prop": "imageinfo", "iiprop": "url|extmetadata|mime|size",
-        "iiextmetadatafilter": "Artist|LicenseShortName|LicenseUrl|DateTimeOriginal",
+        "gsrsearch": f"haswbstatement:P180={SUBJECTS[subject]} filetype:bitmap",
+        "gsrnamespace": 6, "gsrlimit": 36, "prop": "imageinfo", "iiprop": "url|extmetadata|mime|size",
+        "iiextmetadatafilter": "Artist|LicenseUrl|DateTimeOriginal",
         "iiurlwidth": 960, "format": "json", "formatversion": 2,
-    })
-    response.raise_for_status()
-    pages = response.json().get("query", {}).get("pages", [])
-    for page in pages:
-        title = page["title"].removeprefix("File:")
-        if re.search(r"\b(with|and|poster|cover|logo|wax|statue|album|drawing|fan art|high res version)\b", title, re.I):
-            continue
-        if re.search(r"\b" + re.escape(subject) + r"\b", title, re.I) is None:
-            continue
-        info = page["imageinfo"][0]
-        if info.get("mime") != "image/jpeg" or min(info.get("width", 0), info.get("height", 0)) < 600:
-            continue
-        metadata = info.get("extmetadata", {})
-        license_url = text_value(metadata, "LicenseUrl")
-        artist = text_value(metadata, "Artist")
-        if not LICENSE.fullmatch(license_url) or not 2 <= len(artist) <= 140:
-            continue
-        page_url = info.get("descriptionurl", "")
-        image_url = info.get("thumburl", "")
-        image = urlparse(image_url)
-        source = urlparse(page_url)
-        if (image.scheme != "https" or image.netloc not in IMAGE_HOSTS or
-                source.scheme != "https" or source.netloc != "commons.wikimedia.org"):
-            continue
-        year = re.match(r"(19\d{2}|20\d{2})", text_value(metadata, "DateTimeOriginal"))
-        label = "ARCHIVE PHOTO" + (" · " + year.group() if year else "")
-        credit = f'Photo: {artist}, "{title}" (reframed). {page_url} {license_url}'
-        yield photo_path_name(page_url), image_url, label, credit
+    }
+    subject_words = f" {name_words(subject)} "
+    seen = set()
+    following = {}
+    for _ in range(COMMONS_SEARCH_PAGES):
+        response = client.get(COMMONS_API, params={**params, **following})
+        response.raise_for_status()
+        data = response.json()
+        if data.get("error"):
+            raise ValueError("Wikimedia Commons rejected the photo search.")
+        for page in data.get("query", {}).get("pages", []):
+            photo = commons_photo(page, subject_words)
+            if photo and photo[0] not in seen:
+                seen.add(photo[0])
+                yield photo
+        following = data.get("continue")
+        if not following:
+            break
+
+
+def commons_photo(page, subject_words):
+    title = page.get("title", "").removeprefix("File:")
+    words = name_words(title)
+    if subject_words not in f" {words} " or NON_PHOTO_TITLES.search(words):
+        return None
+    images = page.get("imageinfo")
+    if not images:
+        return None
+    info = images[0]
+    if info.get("mime") != "image/jpeg" or min(info.get("width", 0), info.get("height", 0)) < 600:
+        return None
+    metadata = info.get("extmetadata", {})
+    license_url = text_value(metadata, "LicenseUrl")
+    artist = text_value(metadata, "Artist")
+    if not LICENSE.fullmatch(license_url) or not 2 <= len(artist) <= 140:
+        return None
+    page_url = info.get("descriptionurl", "")
+    image_url = info.get("thumburl", "")
+    image = urlparse(image_url)
+    source = urlparse(page_url)
+    if (image.scheme != "https" or image.netloc not in IMAGE_HOSTS or
+            source.scheme != "https" or source.netloc != "commons.wikimedia.org"):
+        return None
+    year = re.match(r"(19\d{2}|20\d{2})", text_value(metadata, "DateTimeOriginal"))
+    label = "ARCHIVE PHOTO" + (" · " + year.group() if year else "")
+    credit = f'Photo: {artist}, "{title}" (reframed). {page_url} {license_url}'
+    return photo_path_name(page_url), image_url, label, credit
 
 
 def photo_path_name(source_url):
@@ -179,7 +215,7 @@ def attempt_selection(folder, subject, curated, previous_credits, previous_diges
 
     cache = folder.parent.parent / "editorial-assets" / "commons"
     cache.mkdir(parents=True, exist_ok=True)
-    with httpx.Client(timeout=5, headers={"User-Agent": USER_AGENT}) as client:
+    with httpx.Client(timeout=8, headers={"User-Agent": USER_AGENT}) as client:
         try:
             for name, url, label, credit in commons_candidates(subject, client):
                 if credit in previous_credits:
@@ -193,7 +229,7 @@ def attempt_selection(folder, subject, curated, previous_credits, previous_diges
                     continue
                 if len(chosen) >= count:
                     break
-        except (httpx.HTTPError, KeyError, ValueError, TypeError, IndexError):
-            pass
+        except (httpx.HTTPError, KeyError, ValueError, TypeError, IndexError) as error:
+            LOG.warning("Wikimedia Commons photo search interrupted for %s (%s).", subject, type(error).__name__)
     return chosen
 
