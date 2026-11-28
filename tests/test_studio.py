@@ -125,6 +125,17 @@ class StudioTests(unittest.TestCase):
             with self.assertRaisesRegex(creation.StudioError, "French voice-over could not be generated"):
                 creation.render(record, draft)
 
+    def test_video_captions_keep_words_in_order_at_readable_lengths(self):
+        scene = "In 1987, the first single hit number one. Then came Dirty Diana."
+        cards = creation.caption_frames(scene, 8)
+        self.assertEqual(" ".join(text for text, _ in cards), scene)
+        self.assertTrue(all(len(text) <= 33 and len(text.split()) <= 5 for text, _ in cards))
+        self.assertAlmostEqual(sum(hold for _, hold in cards), 8)
+        song = "“The Way You Make Me Feel”"
+        cards = creation.caption_frames(f"Then came {song} on the Billboard Hot 100.", 4)
+        self.assertIn(song, [text for text, _ in cards])
+        self.assertFalse(any(text.endswith(" on") for text, _ in cards))
+
     def test_manual_youtube_schedule_respects_cooldown_and_keeps_later_dates(self):
         item = self.generate(format="post")
         self.wait_for(item["id"], lambda draft: draft["state"] == "review")

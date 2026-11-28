@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, StringConstraints, Field, HttpUrl
 
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
-SceneText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=110)]
+SceneText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=210)]
 Platform = Literal["youtube", "instagram"]
 
 
