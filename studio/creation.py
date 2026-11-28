@@ -144,7 +144,7 @@ def fitted(draw, value, width, max_lines, start_size, minimum=25):
     raise StudioError("One of the scene texts is too long for the visual template.")
 
 
-def video_frame(path, brand, caption, photo, index, language, series):
+def video_frame(path, brand, caption, photo, index, language, series, opening=False):
     size = (1080, 1920)
     if photo:
         with Image.open(photo.path) as source:
@@ -163,25 +163,39 @@ def video_frame(path, brand, caption, photo, index, language, series):
     canvas.paste("#100d17", (0, 0, *size), shade.resize(size))
     draw = ImageDraw.Draw(canvas)
     headline = (FRENCH_NAME if language == "fr" else NAME) if series == SERIES else brand
-    kicker, kicker_face = fitted(draw, headline.upper(), 850, 2, 30, minimum=17)
-    draw.multiline_text((76, 124), kicker, fill="#fff3da", font=kicker_face, spacing=6)
-    if photo:
-        label, label_face = fitted(draw, photo.label, 850, 2, 23, minimum=17)
-        draw.multiline_text((76, 230), label, fill="#ffdb9d", font=label_face,
-                            stroke_width=2, stroke_fill="#15111a")
-    content, face = fitted(draw, caption, 790, 3, 69, minimum=25)
-    baseline = draw.multiline_textbbox((0, 0), content, font=face, spacing=10)[3]
-    draw.multiline_text((76, 1510 - baseline), content, fill="#fff9f0", font=face, spacing=10,
-                        stroke_width=3, stroke_fill="#120f17")
+    kicker, kicker_face = fitted(draw, headline.upper(), 820, 2, 26, minimum=17)
+    draw.multiline_text((76, 124), kicker, fill="#fff3da", font=kicker_face, spacing=4)
+    content, face = fitted(draw, caption, 720, 2, 66 if opening else 61, minimum=25)
+    left, top, right, bottom = draw.multiline_textbbox((0, 0), content, font=face, spacing=5, align="center")
+    x = 464 - (right - left) // 2
+    y = 1430 - (bottom - top) // 2
+    draw.multiline_text((x - left, y - top), content, fill="#ffe7b3" if opening else "#fff9f0",
+                        font=face, spacing=5, align="center", stroke_width=4, stroke_fill="#141119")
     canvas.save(path, quality=94)
 
 
 def caption_frames(scene, duration):
-    phrases = textwrap.wrap(scene, width=46, break_long_words=False, break_on_hyphens=False)
-    if not phrases:
+    words = re.findall(r'“[^”]+”[,.!?;:]?|«[^»]+»[,.!?;:]?|\S+', scene)
+    if not words:
         return [(scene, duration)]
-    weight = sum(len(phrase) for phrase in phrases)
-    return [(phrase, duration * len(phrase) / weight) for phrase in phrases]
+    phrases, phrase = [], []
+    for word in words:
+        candidate = " ".join([*phrase, word])
+        if phrase and (len(candidate.split()) > 5 or len(candidate) > 33):
+            carry = []
+            if len(phrase) > 1 and phrase[-1].lower() in {"a", "an", "the", "to", "on", "of", "et", "de", "du", "la", "le"}:
+                carry.append(phrase.pop())
+            phrases.append(" ".join(phrase))
+            phrase = carry
+        phrase.append(word)
+        if len(phrase) >= 2 and word.rstrip('”"').endswith((",", ".", "?", "!", ":", ";")) and word.casefold() != "no.":
+            phrases.append(" ".join(phrase))
+            phrase = []
+    if phrase:
+        phrases.append(" ".join(phrase))
+    weights = [sum(len(word.strip(',.?!:;”"')) + 2 for word in phrase.split()) for phrase in phrases]
+    total = sum(weights)
+    return [(phrase, duration * weight / total) for phrase, weight in zip(phrases, weights)]
 
 
 def frame(path, brand, title, scene, index, total, height, style=None, language=None):
@@ -320,15 +334,16 @@ def render_video(record, draft, folder, photos, binary, language, style):
     credits = {narration_credit: None} if narration_credit else {}
     total_duration = 0.0
     for index, scene in enumerate(draft.scenes):
-        duration = lengths[index] if lengths else max(3, min(9, len(scene.split()) / 2.3 + 1))
+        duration = lengths[index] if lengths else max(3, min(17, len(scene.split()) / 2.3 + 1))
         total_duration += duration
+        photo = photos[index % len(photos)] if photos else None
+        if photo:
+            credits[photo.credit] = None
         for caption, hold in caption_frames(scene, duration):
             shot = len(frame_names)
             filename = f"frame-{shot}.jpg"
-            photo = photos[shot % len(photos)] if photos else None
-            video_frame(folder / filename, record["brand"], caption, photo, shot, language, record.get("series"))
-            if photo:
-                credits[photo.credit] = None
+            video_frame(folder / filename, record["brand"], caption, photo, index, language,
+                        record.get("series"), opening=index == 0)
             frame_names.append(filename)
             playlist.extend((f"file {filename}", f"duration {hold:.4f}"))
     playlist.append(f"file {frame_names[-1]}")

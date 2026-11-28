@@ -146,7 +146,7 @@ class CompanyTests(unittest.TestCase):
         self.assertEqual(job["content_id"], identity)
         self.assertEqual(job["region"], "FR")
         draft = self.client.get(f"/api/content/{identity}").json()
-        self.assertEqual(draft["sources"], [archive["url"]])
+        self.assertEqual(draft["sources"], [archive["url"], *archive.get("story_sources", [])])
         self.assertEqual(draft["state"], "approved")
         self.assertIsNone(draft["error"])
         with store.db() as conn:
@@ -214,6 +214,27 @@ class CompanyTests(unittest.TestCase):
             company.product_manager(job, data)
         self.assertEqual(data["source"]["id"], "marvel-doomsday-ticketing")
         self.assertEqual(data["product"]["kind"], "marvel")
+
+    def test_sourced_short_builds_towards_a_verified_payoff_in_each_language(self):
+        source = next(item for item in evidence_library() if item["id"] == "mj-bad-five-number-ones")
+        for language in ("en", "fr"):
+            with self.subTest(language=language):
+                job = {"prompt": "", "format": "vertical", "user_sources": "[]"}
+                data = {"source": source, "language": language}
+                company.writer(job, data)
+                draft = data["draft"]
+                self.assertNotIn("Dirty Diana", draft["scenes"][0])
+                self.assertIn("Dirty Diana", draft["scenes"][-2])
+                self.assertIn("Smooth Criminal", draft["scenes"][-1])
+                self.assertEqual(data["source_urls"], [source["url"], *source["story_sources"]])
+                self.assertIn(source["story_sources"][0], draft["caption"])
+
+    def test_single_fact_short_has_no_narrated_filler(self):
+        source = next(item for item in evidence_library() if item["id"] == "mj-off-the-wall")
+        draft, sources = company.source_short(source, "en")
+        self.assertEqual(draft.scenes, [source["en"]])
+        self.assertIn("Off the Wall", draft.title)
+        self.assertEqual(sources, [source["url"]])
 
     def test_declining_a_held_draft_cancels_pending_uploads(self):
         identity = self.client.post("/api/company/campaigns", json={

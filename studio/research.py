@@ -2,12 +2,14 @@ import html
 import json
 import re
 from datetime import date, datetime, timedelta, timezone
+from typing import Annotated, Literal
 from xml.etree import ElementTree
 
 import httpx
 from pydantic import BaseModel, Field, HttpUrl, ValidationError
 
 from .config import DATA, setting
+from .models import SceneText
 
 
 MARKETS = {
@@ -78,6 +80,9 @@ class Reference(BaseModel):
     published_on: date | None = None
     release_on: date | None = None
     image_subject: str | None = Field(default=None, max_length=80)
+    story: dict[Literal["en", "fr"], Annotated[list[SceneText], Field(min_length=2, max_length=6)]] = Field(
+        default_factory=dict)
+    story_sources: list[HttpUrl] = Field(default_factory=list, max_length=4)
 
 
 def custom_references():
@@ -96,20 +101,54 @@ def evidence_library():
                "en": row.en, "fr": row.fr, "kind": "Official update" if row.published_on else "History",
                "date": row.published_on.isoformat() if row.published_on else None,
                "release_on": row.release_on.isoformat() if row.release_on else None,
-               "image_subject": row.image_subject} for row in custom_references()]
+               "image_subject": row.image_subject, "story": row.story,
+               "story_sources": [str(url) for url in row.story_sources]} for row in custom_references()]
     features = [
         {"id": "mj-bad-five-number-ones", "beat": "michael-jackson", "subject": "Michael Jackson",
          "kind": "History", "url": "https://rockhall.com/inductees/michael-jackson/5/",
          "en": "Michael Jackson’s Bad was the first album to produce five number-one singles on the Billboard Hot 100.",
          "fr": "Avec Bad, Michael Jackson a signé le premier album à placer cinq singles en tête du Billboard Hot 100.",
-         "feature": {"en": "The Michael Jackson album that hit No. 1 five times",
-                     "fr": "L’album de Michael Jackson aux cinq numéros un"}},
+         "feature": {"en": "The song that sealed Michael Jackson’s five No. 1 streak",
+                     "fr": "Le titre qui a offert à Michael Jackson son cinquième numéro un"},
+         "story_sources": ["https://store-fr.michaeljackson.com/products/michael-jackson-bad-lp-picture"],
+         "story": {
+             "en": [
+                 "Which song gave Michael Jackson his fifth number one from the same album?",
+                 "It started in 1987. “I Just Can't Stop Loving You” hit number one, then so did “Bad”.",
+                 "“The Way You Make Me Feel” and “Man in the Mirror” took the streak to four.",
+                 "Then came “Dirty Diana”. Bad became the first album with five number ones on the Billboard Hot 100.",
+                 "And the wild part? “Smooth Criminal”, from that very same album, only got to number seven.",
+             ],
+             "fr": [
+                 "Quel titre a offert à Michael Jackson son cinquième numéro un avec le même album ?",
+                 "En 1987, «I Just Can’t Stop Loving You» prend la tête du classement. Puis c’est au tour de «Bad».",
+                 "«The Way You Make Me Feel» et «Man in the Mirror» portent la série à quatre.",
+                 "Avec «Dirty Diana», Bad devient le premier album à placer cinq titres en tête du Hot 100.",
+                 "Et «Smooth Criminal», sur le même album ? Il s’est arrêté à la septième place.",
+             ],
+         }},
         {"id": "elton-first-solo-uk-number-one", "beat": "celebrity", "subject": "Elton John",
          "kind": "History", "url": "https://www.eltonjohn.com/stories/diamond-moments-sacrifice",
          "en": "Elton John released more than 50 UK singles before Sacrifice earned him his first solo UK number one.",
          "fr": "Elton John a sorti plus de 50 singles au Royaume-Uni avant son premier numéro un en solo avec Sacrifice.",
-         "feature": {"en": "Elton John’s first solo UK No. 1 came after more than 50 singles",
-                     "fr": "Le premier numéro un britannique d’Elton John en solo"}},
+         "feature": {"en": "Elton John’s first solo UK No. 1 took two tries",
+                     "fr": "Elton John a dû s’y reprendre à deux fois pour son premier numéro un solo"},
+         "story": {
+             "en": [
+                 "Elton John’s first solo UK number one nearly stalled at number fifty-five.",
+                 "He’d already put out more than fifty singles in Britain. His only UK number one was a duet.",
+                 "Then a BBC radio host started playing Sacrifice, months after its first release.",
+                 "Elton put it out again, this time alongside Healing Hands.",
+                 "On June twenty-third, nineteen ninety, Sacrifice finally took him to number one on his own.",
+             ],
+             "fr": [
+                 "Le premier numéro un solo d’Elton John au Royaume-Uni avait d’abord plafonné à la 55e place.",
+                 "Il avait déjà sorti plus de cinquante singles. Son seul numéro un britannique était un duo.",
+                 "Puis un animateur de la BBC a remis Sacrifice à l’antenne, des mois après sa sortie.",
+                 "Elton l’a ressorti avec Healing Hands sur le même disque.",
+                 "Le 23 juin 1990, Sacrifice lui a enfin offert la première place en solo.",
+             ],
+         }},
         {"id": "marvel-doomsday-ticketing", "beat": "marvel", "subject": "Avengers: Doomsday",
          "image_subject": "Robert Downey Jr", "kind": "Official update", "date": "2026-11-23", "release_on": "2026-12-18",
          "url": "https://thewaltdisneycompany.com/news/movie-ticketing-disney-plus-avengers-doomsday/",
