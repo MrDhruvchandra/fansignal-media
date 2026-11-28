@@ -11,6 +11,7 @@ from .config import DATA, PORT, setting
 STAGES = {
     "research": ("Audience Researcher", "researcher", "Gather regional demand and source references."),
     "strategy": ("Programming Strategist", "pm", "Assign a market, topic, and original editorial angle."),
+    "product_manager": ("Product Manager", "pm", "Use channel performance to choose verified fallback topics and guide creative tests. Track growth signals. Report revenue and cost only when measured."),
     "writer": ("Script Agent", "researcher", "Write reels and Shorts around documented source material."),
     "production": ("Executive Producer", "ceo", "Render branded video, narration, and image posts."),
     "editorial": ("Standards Editor", "qa", "Check sources and rights, and route exceptions to the dashboard."),
@@ -31,7 +32,7 @@ def configuration():
     path = DATA / "paperclip-company.json"
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-        if len(value.get("secret", "")) >= 32 and all(stage in value["agents"] for stage in STAGES):
+        if len(value.get("secret", "")) >= 32 and STAGES.keys() - {"product_manager"} <= value["agents"].keys():
             return value
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -127,6 +128,32 @@ def provision():
     return result
 
 
+def provision_product_manager():
+    config = configuration()
+    if not config:
+        raise PaperclipError("Provision the FanSignal company first.")
+    name, role, description = STAGES["product_manager"]
+    path = f"/companies/{config['id']}/agents"
+    previous = next((row for row in request("GET", path) if row["name"] == name), None)
+    callback = setting("PAPERCLIP_CALLBACK_ORIGIN", f"http://127.0.0.1:{PORT}").rstrip("/")
+    props = {
+        "name": name, "title": name, "role": role, "capabilities": description,
+        "reportsTo": config["agents"]["production"],
+        "adapterType": "http", "adapterConfig": {
+            "url": f"{callback}/api/company/agents/product_manager", "method": "POST", "timeoutMs": 10000,
+            "headers": {"Authorization": f"Bearer {config['secret']}"},
+        },
+        "runtimeConfig": {"heartbeat": {"enabled": True, "intervalSec": 0,
+                                        "wakeOnAssignment": True, "wakeOnDemand": True}},
+    }
+    agent = request("PATCH", "/agents/" + previous["id"], json=props) if previous else request("POST", path, json=props)
+    config["agents"]["product_manager"] = agent["id"]
+    pending = DATA / "paperclip-company.pending"
+    pending.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    pending.replace(DATA / "paperclip-company.json")
+    return agent
+
+
 def prepare_issue(config, job):
     path = f"/companies/{config['id']}/issues"
     marker = f"FanSignal {job['id']}"
@@ -142,13 +169,19 @@ def prepare_issue(config, job):
     return issue["id"], issue.get("identifier") or issue["id"]
 
 
+def assignment_key(job):
+    key = f"fansignal-{job['id']}-{job['stage']}-{job['attempts']}"
+    round_number = len(json.loads(job["payload"]).get("photo_failures", []))
+    return f"{key}-photo-{round_number}" if round_number else key
+
+
 def assign(config, job):
     agent = config["agents"][job["stage"]]
     request("PATCH", f"/issues/{job['issue_id']}", json={"status": "todo", "assigneeAgentId": agent})
     request("POST", f"/agents/{agent}/wakeup", json={
         "source": "on_demand", "triggerDetail": "system",
         "payload": {"issueId": job["issue_id"]}, "reason": "FanSignal editorial assignment",
-        "idempotencyKey": f"fansignal-{job['id']}-{job['stage']}-{job['attempts']}",
+        "idempotencyKey": assignment_key(job),
     })
 
 

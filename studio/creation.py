@@ -11,10 +11,10 @@ from pathlib import Path
 import httpx
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
-from . import audio as studio_audio
+from . import audio as studio_audio, fresh_media
 from .config import MEDIA, cloud_limit, enabled, setting
 from .pop_history import SERIES, NAME, FRENCH_NAME
-from .editorial_media import music_for, photos_for, write_credits
+from .editorial_media import music_for, write_credits
 from .models import Draft
 from .store import reserve_cloud_call
 
@@ -295,7 +295,12 @@ def render(record, draft):
     binary = ffmpeg()
     if not binary:
         raise StudioError("FFmpeg is required to render Shorts and Reels.")
-    photos = photos_for(draft.title)
+    with fresh_media.select_photos(folder, draft.title, record.get("subject"), min(4, len(draft.scenes)),
+                                  require_fresh=record.get("require_fresh", False)) as photos:
+        return render_video(record, draft, folder, photos, binary, language, style)
+
+
+def render_video(record, draft, folder, photos, binary, language, style):
     original_score = False
     narration_credit = None
     if draft.upload_sound:
@@ -304,6 +309,8 @@ def render(record, draft):
         audio, lengths, narration_credit = studio_audio.ensemble(folder, draft.scenes, language)
         if not audio:
             audio, lengths = soundtrack(folder, draft.scenes, language)
+        if not audio and studio_audio.language_code(language) == "fr":
+            raise StudioError("French voice-over could not be generated. Retry when a French narrator is available.")
         original_score = studio_audio.SCORE.is_file()
         if original_score:
             music, music_credit = studio_audio.SCORE, studio_audio.SCORE_CREDIT

@@ -74,6 +74,7 @@ function badge(state) {
 }
 
 function displayState(draft) {
+  if (draft.state === "review" || draft.state === "rejected") return draft.state;
   if (draft.deliveries.some(delivery => delivery.state === "uncertain")) return "uncertain";
   if (draft.deliveries.some(delivery => delivery.state === "publishing")) return "publishing";
   if (draft.deliveries.some(delivery => delivery.state === "scheduled")) return "scheduled";
@@ -218,7 +219,8 @@ function renderStudio() {
 function renderLibrary() {
   const filter = $("#library-filter").value;
   const list = studio.content.filter(draft => filter === "all" ||
-    draft.state === filter || draft.deliveries.some(delivery => delivery.state === filter));
+    draft.state === filter || ((filter !== "scheduled" || draft.state === "approved") &&
+      draft.deliveries.some(delivery => delivery.state === filter)));
   renderMarkup("#library", draftList(list, "No posts match this view."));
 }
 

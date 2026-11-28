@@ -36,7 +36,7 @@ class CompanyTests(unittest.TestCase):
 
     def wake(self, config, job):
         stage = job["stage"]
-        payload = {"agentId": config["agents"][stage], "runId": f"{job['id']}-{stage}-{job['attempts']}",
+        payload = {"agentId": config["agents"][stage], "runId": company.paperclip.assignment_key(job),
                    "context": {"taskId": job["issue_id"]}}
         self.assertEqual(self.client.post(f"/api/company/agents/{stage}", json=payload).status_code, 401)
         auth = {"Authorization": "Bearer " + config["secret"]}
@@ -45,8 +45,8 @@ class CompanyTests(unittest.TestCase):
         self.assertEqual(self.client.post(f"/api/company/agents/{stage}", json=payload,
                                          headers=auth).json(), {"accepted": False})
 
-    def advance(self, identity, state):
-        for _ in range(20):
+    def advance(self, identity, state, ticks=20):
+        for _ in range(ticks):
             company.tick(self.config)
             status = self.client.get("/api/studio").json()
             row = next(row for row in status["company"]["campaigns"] if row["id"] == identity)
@@ -59,14 +59,19 @@ class CompanyTests(unittest.TestCase):
             identity = company.insert_campaign(
                 conn, company.Campaign(format="post", region="FR", beat="k-pop"),
                 "2026-01-01T00:00:00+00:00")
-        job = self.advance(identity, "waiting_connection")
+        recent = {"id": "bts-official", "beat": "k-pop", "subject": "BTS",
+                  "kind": "Official update", "date": store.timestamp()[:10],
+                  "url": "https://example.org/release", "en": "BTS announced a release.",
+                  "fr": "BTS a annoncé une sortie."}
+        with patch.object(company, "gather", return_value=([*evidence_library(), recent], [], [])):
+            job = self.advance(identity, "waiting_connection")
         self.assertEqual(job["issue_label"], "FAN-1")
         draft = self.client.get(f"/api/content/{job['content_id']}").json()
         self.assertEqual(draft["state"], "approved")
         self.assertIn("Page de fans non officielle", draft["draft"]["caption"])
         self.assertEqual(self.client.get(draft["asset"]).status_code, 200)
         roles = [call.args[1]["stage"] for call in self.assignment.call_args_list]
-        self.assertEqual(roles, list(company.STAGES)[:6])
+        self.assertEqual(roles, list(company.STAGES)[:-1])
 
     def test_manual_review_resumes_distribution(self):
         response = self.client.post("/api/company/campaigns", json={
@@ -107,20 +112,154 @@ class CompanyTests(unittest.TestCase):
         self.assertEqual(draft["deliveries"], [])
         self.assertTrue(draft["sources"])
 
-    def test_series_in_scheduled_rotation_keeps_explicit_beat_and_rejects_invalid_requests(self):
+    def test_scheduled_short_replaces_story_when_fresh_photos_are_unavailable(self):
+        with store.db() as conn:
+            identity = company.insert_campaign(conn, company.Campaign(region="FR", beat="celebrity"),
+                                               "2026-11-27T09:30:00+00:00")
+        recent = {
+            "id": "elton-news", "beat": "celebrity", "subject": "Elton John",
+            "kind": "Official update", "date": store.timestamp()[:10],
+            "url": "https://example.org/elton", "en": "Elton John released a concert recording.",
+            "fr": "Elton John a publié un enregistrement de concert.",
+        }
+        archive = next(item for item in evidence_library() if item["id"] == "mj-bad-five-number-ones")
+        rendered = []
+
+        def render(record, _draft):
+            rendered.append(record["subject"])
+            self.assertTrue(record["require_fresh"])
+            self.assertEqual(record["voice_language"], "fr")
+            if record["subject"] == "Elton John":
+                raise company.FreshPhotoUnavailable("No unused, credited photo was available for this story.")
+            folder = company.MEDIA / record["id"]
+            folder.mkdir(exist_ok=True)
+            (folder / "short.mp4").write_bytes(bytes(2048))
+            return True
+
+        evidence = [recent, {**recent, "id": "elton-second-story", "url": "https://example.org/elton-2"}, archive]
+        with patch.object(company, "gather", return_value=(evidence, [], [])), \
+                patch.object(company, "render", side_effect=render), \
+                patch.object(company, "media_credits", return_value=["Photo: New licensed photo"]):
+            job = self.advance(identity, "waiting_connection", ticks=35)
+
+        self.assertEqual(rendered, ["Elton John", "Michael Jackson"])
+        self.assertEqual(job["content_id"], identity)
+        self.assertEqual(job["region"], "FR")
+        draft = self.client.get(f"/api/content/{identity}").json()
+        self.assertEqual(draft["sources"], [archive["url"]])
+        self.assertEqual(draft["state"], "approved")
+        self.assertIsNone(draft["error"])
+        with store.db() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM content").fetchone()[0], 1)
+
+    def test_scheduled_short_stops_after_bounded_photo_replacements(self):
+        with store.db() as conn:
+            identity = company.insert_campaign(conn, company.Campaign(beat="celebrity"),
+                                               "2026-11-27T09:30:00+00:00")
+        evidence = [{"id": f"story-{index}", "beat": "celebrity", "subject": subject,
+                     "kind": "History", "url": f"https://example.org/{index}",
+                     "en": "Verified archive fact.", "fr": "Fait d’archives vérifié."}
+                    for index, subject in enumerate(("Elton John", "Michael Jackson", "Taylor Swift", "BTS"))]
+        with patch.object(company, "gather", return_value=(evidence, [], [])), \
+                patch.object(company, "render", side_effect=company.FreshPhotoUnavailable("No photo.")) as render:
+            job = self.advance(identity, "skipped", ticks=45)
+        self.assertEqual(render.call_count, 3)
+        self.assertIn("after trying alternate stories", job["error"])
+        self.assertEqual(self.client.get(f"/api/content/{identity}").json()["deliveries"], [])
+
+    def test_automatic_edition_skips_old_and_future_stories(self):
         self.assertEqual(self.client.post("/api/company/campaigns", json={
             "series": "pop-history", "format": "post",
         }).status_code, 422)
         with store.db() as conn:
             identity = company.insert_campaign(conn, company.Campaign(beat="k-pop"), "2026-01-01T00:00:00+00:00")
             job = dict(conn.execute("SELECT * FROM campaign WHERE id=?", (identity,)).fetchone())
-        facts = {"candidates": evidence_library()}
-        with patch.object(company, "photos_for", return_value=[object()]):
+        news = {"id": "bts-official", "beat": "k-pop", "subject": "BTS",
+                "kind": "Official update", "url": "https://example.org/bts"}
+        facts = {"candidates": [*evidence_library(), {**news, "date": "2025-12-01"},
+                                {**news, "date": "2026-01-05"}]}
+        with patch.object(company, "timestamp", return_value="2026-01-01T04:00:00+00:00"):
+            facts["candidates"] = [item for item in facts["candidates"] if item["kind"] != "History"]
             company.strategy(job, facts)
-        self.assertEqual(facts["episode_id"], "pop-history-bts-hot100")
+            company.product_manager(job, facts)
         with store.db() as conn:
-            saved = conn.execute("SELECT series, forced_review FROM campaign WHERE id=?", (identity,)).fetchone()
-        self.assertEqual(tuple(saved), ("pop-history", 0))
+            saved = conn.execute("SELECT state, source_key, series FROM campaign WHERE id=?", (identity,)).fetchone()
+        self.assertEqual(tuple(saved), ("skipped", None, None))
+
+    def test_product_manager_uses_manual_post_views_for_history_and_rotates_marvel(self):
+        with store.db() as conn:
+            identity = company.insert_campaign(conn, company.Campaign(beat="celebrity"), "2026-11-27T00:00:00+00:00")
+            for content_id, title, views in (("mj", "Michael Jackson · Time capsule", 1100), ("elton", "Elton John · Archive", 1800)):
+                now = store.timestamp()
+                conn.execute("""INSERT INTO content (id,brand,topic,format,provider,brief,sources,state,created_at,updated_at)
+                    VALUES (?,'FanSignal',?,'vertical','template','Test','[]','approved',?,?)""", (content_id,title,now,now))
+                conn.execute("""INSERT INTO delivery (content_id,platform,state,due_at,updated_at,views,measured_at)
+                    VALUES (?,'youtube','published',?,?,?,?)""", (content_id,now,now,views,now))
+            job = dict(conn.execute("SELECT * FROM campaign WHERE id=?", (identity,)).fetchone())
+        ideas = [item for item in evidence_library() if item["id"] in {
+            "mj-bad-five-number-ones", "elton-first-solo-uk-number-one", "marvel-doomsday-ticketing",
+        }]
+        data = {"market": "US", "language": "en", "fallback_candidates": ideas}
+        with patch.object(company, "timestamp", return_value="2026-11-27T00:00:00+00:00"):
+            company.product_manager(job, data)
+        self.assertEqual(data["source"]["id"], "elton-first-solo-uk-number-one")
+        self.assertEqual(data["product"]["kind"], "history")
+        self.assertEqual(data["product"]["best_previous_subject_views"], 1800)
+        with store.db() as conn:
+            for hour in ("02", "04"):
+                previous = company.insert_campaign(conn, company.Campaign(), f"2026-11-26T{hour}:00:00+00:00")
+                conn.execute("""UPDATE campaign SET payload='{"product":{"kind":"history"}}' WHERE id=?""", (previous,))
+        data = {"market": "US", "language": "en", "fallback_candidates": ideas}
+        with patch.object(company, "timestamp", return_value="2026-11-27T00:00:00+00:00"):
+            company.product_manager(job, data)
+        self.assertEqual(data["source"]["id"], "marvel-doomsday-ticketing")
+        self.assertEqual(data["product"]["kind"], "marvel")
+
+    def test_declining_a_held_draft_cancels_pending_uploads(self):
+        identity = self.client.post("/api/company/campaigns", json={
+            "format": "post", "prompt": "Make a Reel about Michael Jackson Thriller",
+        }).json()["id"]
+        self.advance(identity, "waiting_approval")
+        now = store.timestamp()
+        with store.db() as conn:
+            conn.execute("""INSERT INTO delivery (content_id,platform,state,due_at,updated_at,error)
+                VALUES (?,'youtube','scheduled',?,?,'Previous limit')""", (identity, now, now))
+            conn.execute("""INSERT INTO delivery (content_id,platform,state,due_at,updated_at,remote_id)
+                VALUES (?,'instagram','published',?,?,'existing-post')""", (identity, now, now))
+        endpoint = f"/api/content/{identity}"
+        response = self.client.post(endpoint + "/reject")
+        self.assertEqual(response.status_code, 200, response.text)
+        item = self.client.get(endpoint).json()
+        self.assertEqual(item["state"], "rejected")
+        self.assertEqual(item["campaign"]["state"], "cancelled")
+        deliveries = {row["platform"]: row for row in item["deliveries"]}
+        self.assertEqual(deliveries["youtube"]["state"], "cancelled")
+        self.assertIsNone(deliveries["youtube"]["error"])
+        self.assertEqual(deliveries["instagram"]["state"], "published")
+        self.assertEqual(deliveries["instagram"]["remote_id"], "existing-post")
+
+    def test_stale_automatic_upload_returns_to_review(self):
+        now = "2026-01-11T00:00:00+00:00"
+        with store.db() as conn:
+            identity = company.insert_campaign(conn, company.Campaign(), "2026-01-01T00:00:00+00:00")
+            conn.execute("""INSERT INTO content
+                (id,brand,topic,format,provider,brief,sources,state,created_at,updated_at)
+                VALUES (?,'FanSignal','Test','vertical','company','Test','[]','approved',?,?)""",
+                (identity, now, now))
+            conn.execute("""UPDATE campaign SET content_id=?,state='waiting_delivery',
+                payload='{"source":{"kind":"Official update","date":"2026-01-01"}}' WHERE id=?""",
+                (identity, identity))
+            conn.execute("INSERT INTO delivery (content_id,platform,state,due_at,updated_at) VALUES (?,'youtube','scheduled',?,?)",
+                         (identity, now, now))
+            company.hold_outdated_editions(conn, now)
+            self.assertEqual(conn.execute("SELECT state FROM content WHERE id=?", (identity,)).fetchone()[0], "review")
+            self.assertEqual(conn.execute("SELECT state FROM campaign WHERE id=?", (identity,)).fetchone()[0], "waiting_approval")
+            self.assertEqual(conn.execute("SELECT state FROM delivery WHERE content_id=?", (identity,)).fetchone()[0], "scheduled")
+            # An explicit subsequent approval allows a historical upload once the operator has reviewed it.
+            conn.execute("UPDATE content SET state='approved' WHERE id=?", (identity,))
+            company.event(conn, identity, "editorial", company.APPROVAL_EVENT)
+            company.hold_outdated_editions(conn, now)
+            self.assertEqual(conn.execute("SELECT state FROM content WHERE id=?", (identity,)).fetchone()[0], "approved")
 
     def test_automatic_youtube_queue_preserves_order_and_spacing_during_cooldown(self):
         resume = "2035-01-01T00:00:00+00:00"

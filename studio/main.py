@@ -15,6 +15,7 @@ from pydantic import Field
 
 from . import company, retention
 from .config import MEDIA, PORT, ROOT, cloud_limit, enabled, setting
+from .fresh_media import FreshPhotoUnavailable
 from .creation import StudioError, cloud_ready, create_draft, ffmpeg, render
 from .editorial_media import credited_caption
 from .models import Approval, Draft, Pause, Request, Schedule
@@ -48,6 +49,7 @@ def next_job():
             return None
         if enabled("ENABLE_PUBLISHING"):
             now = timestamp()
+            company.hold_outdated_editions(conn, now)
             recent_cutoff = (datetime.fromisoformat(now) - company.RESEARCH_INTERVAL).isoformat(timespec="seconds")
             delivery = claim(conn, "delivery", "publishing", ("scheduled",),
                 ("content_id", "platform"), """
@@ -95,7 +97,7 @@ def run_generation(record):
                              (draft.model_dump_json(), model, record["id"]))
         render(record, draft)
         state, error = "review", None
-    except StudioError as exception:
+    except (StudioError, FreshPhotoUnavailable) as exception:
         state, error = "failed", str(exception)
     except Exception:
         LOG.exception("Draft generation failed")

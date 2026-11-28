@@ -1,7 +1,7 @@
 import html
 import json
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from xml.etree import ElementTree
 
 import httpx
@@ -24,6 +24,8 @@ BEATS = {
               "subjects": {"BLACKPINK": "UCOmHUn--16B90oW2L6FRR3A", "BTS": "UCLkAepWjdylmXSltofFvsYQ"}},
     "celebrity": {"label": "Celebrity culture", "q": "Taylor Swift pop culture facts",
                   "subjects": {"Taylor Swift": "UCqECaJ8Gagnn7YCbPEzWH6g"}},
+    "marvel": {"label": "Marvel movies", "q": "Marvel Studios upcoming movie official",
+               "subjects": {"Marvel Entertainment": "UCvC4D8onUfXzvjTOM-dBfEA"}},
 }
 ROCK = "https://rockhall.com/inductees/michael-jackson/"
 BLACKPINK = "https://www.guinnessworldrecords.com/news/icons/blackpink-k-pop-sensations"
@@ -61,6 +63,7 @@ HISTORY = [
      "Midnights won Album of the Year at the 2024 Grammy Awards, Taylor Swift's fourth win in the category.",
      "Midnights a remporté le Grammy de l’album de l’année en 2024, le quatrième de Taylor Swift."),
 ]
+NEWS_DAYS = 10
 NAMESPACES = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
 
 
@@ -72,6 +75,9 @@ class Reference(BaseModel):
     en: str = Field(min_length=1, max_length=210)
     fr: str = Field(min_length=1, max_length=210)
     channel: str | None = Field(default=None, pattern=r"^UC[\w-]{22}$")
+    published_on: date | None = None
+    release_on: date | None = None
+    image_subject: str | None = Field(default=None, max_length=80)
 
 
 def custom_references():
@@ -87,14 +93,53 @@ def evidence_library():
     starter = [{"id": key, "beat": beat, "subject": subject, "url": url, "en": english, "fr": french,
                 "kind": "History"} for key, beat, subject, url, english, french in HISTORY]
     custom = [{"id": "editorial-" + row.id, "beat": row.beat, "subject": row.subject, "url": str(row.url),
-               "en": row.en, "fr": row.fr, "kind": "History"} for row in custom_references()]
-    return list({row["id"]: row for row in (*starter, *custom)}.values())
+               "en": row.en, "fr": row.fr, "kind": "Official update" if row.published_on else "History",
+               "date": row.published_on.isoformat() if row.published_on else None,
+               "release_on": row.release_on.isoformat() if row.release_on else None,
+               "image_subject": row.image_subject} for row in custom_references()]
+    features = [
+        {"id": "mj-bad-five-number-ones", "beat": "michael-jackson", "subject": "Michael Jackson",
+         "kind": "History", "url": "https://rockhall.com/inductees/michael-jackson/5/",
+         "en": "Michael Jackson’s Bad was the first album to produce five number-one singles on the Billboard Hot 100.",
+         "fr": "Avec Bad, Michael Jackson a signé le premier album à placer cinq singles en tête du Billboard Hot 100.",
+         "feature": {"en": "The Michael Jackson album that hit No. 1 five times",
+                     "fr": "L’album de Michael Jackson aux cinq numéros un"}},
+        {"id": "elton-first-solo-uk-number-one", "beat": "celebrity", "subject": "Elton John",
+         "kind": "History", "url": "https://www.eltonjohn.com/stories/diamond-moments-sacrifice",
+         "en": "Elton John released more than 50 UK singles before Sacrifice earned him his first solo UK number one.",
+         "fr": "Elton John a sorti plus de 50 singles au Royaume-Uni avant son premier numéro un en solo avec Sacrifice.",
+         "feature": {"en": "Elton John’s first solo UK No. 1 came after more than 50 singles",
+                     "fr": "Le premier numéro un britannique d’Elton John en solo"}},
+        {"id": "marvel-doomsday-ticketing", "beat": "marvel", "subject": "Avengers: Doomsday",
+         "image_subject": "Robert Downey Jr", "kind": "Official update", "date": "2026-11-23", "release_on": "2026-12-18",
+         "url": "https://thewaltdisneycompany.com/news/movie-ticketing-disney-plus-avengers-doomsday/",
+         "en": "Disney says U.S. Disney Plus subscribers can buy Avengers: Doomsday tickets through the app. The U.S. cinema release is December 18, 2026.",
+         "fr": "Aux États-Unis, Disney Plus permet d’acheter des billets pour Avengers: Doomsday, prévu au cinéma le 18 décembre 2026.",
+         "feature": {"en": "Disney Plus now sells Avengers: Doomsday cinema tickets",
+                     "fr": "Disney Plus propose des billets pour Avengers: Doomsday"}},
+    ]
+    return list({row["id"]: row for row in (*features, *starter, *custom)}.values())
+
+
+def fresh_story(item, today):
+    if item.get("kind") != "Official update" or not item.get("date"):
+        return False
+    try:
+        published = date.fromisoformat(item["date"])
+    except (TypeError, ValueError):
+        return False
+    upcoming = item.get("release_on")
+    return (today - timedelta(days=NEWS_DAYS - 1) <= published <= today
+            and (not upcoming or today.isoformat() < upcoming))
 
 
 def official_updates(client):
-    cutoff = datetime.now(timezone.utc) - timedelta(days=10)
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=NEWS_DAYS)
     updates = []
     warnings = []
+    movies = {item["subject"]: item for item in evidence_library()
+              if item["beat"] == "marvel" and item.get("release_on") and item["release_on"] > now.date().isoformat()}
     coverage = {beat: dict(data["subjects"]) for beat, data in BEATS.items()}
     for row in custom_references():
         if row.channel:
@@ -107,20 +152,29 @@ def official_updates(client):
                 if len(response.content) > 768_000:
                     raise ValueError("Unexpected feed size")
                 entries = ElementTree.fromstring(response.content).findall("a:entry", NAMESPACES)
-                for entry in entries[:4]:
+                for entry in entries[:12 if beat == "marvel" else 4]:
                     video = entry.findtext("yt:videoId", namespaces=NAMESPACES) or ""
                     published = entry.findtext("a:published", namespaces=NAMESPACES) or ""
                     title = (entry.findtext("a:title", namespaces=NAMESPACES) or "").strip()
                     if not re.fullmatch(r"[\w-]{11}", video, re.ASCII) or not title or len(title) > 95:
                         continue
-                    if datetime.fromisoformat(published) < cutoff:
+                    movie = {}
+                    if beat == "marvel":
+                        words = re.sub(r"\W+", " ", title.casefold())
+                        movie = next((item for film, item in movies.items()
+                                      if re.sub(r"\W+", " ", film.casefold()) in words), None)
+                        if movie is None:
+                            continue
+                    if not cutoff <= datetime.fromisoformat(published) <= now:
                         continue
                     date = published[:10]
-                    updates.append({"id": f"official-{video}", "beat": beat, "subject": subject,
+                    updates.append({"id": f"official-{video}", "beat": beat,
+                                    "subject": movie.get("subject", subject), "image_subject": movie.get("image_subject"),
+                                    "release_on": movie.get("release_on"),
                                     "url": f"https://www.youtube.com/watch?v={video}", "kind": "Official update",
                                     "en": f"{subject}'s official channel published “{title}” on {date}.",
                                     "fr": f"La chaîne officielle de {subject} a publié « {title} » le {date}.",
-                                    "date": date})
+                                    "date": date, "headline": title})
             except (httpx.HTTPError, ElementTree.ParseError, ValueError, TypeError):
                 warnings.append(f"Official upload feed unavailable for {subject}.")
     return updates, warnings
