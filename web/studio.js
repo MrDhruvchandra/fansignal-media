@@ -251,6 +251,11 @@ function renderCompany() {
   $("#company-engine").textContent = !company.paperclip ? "Paperclip setup needed" :
     studio.paused ? "Automation paused" : mode + (studio.youtube_upload_resume_at ? " · YouTube limit" :
       canPublish ? "" : " · publishing off");
+  const timing = [
+    company.next_research_at && "Next research " + new Date(company.next_research_at).toLocaleString(),
+    studio.youtube_upload_resume_at && "YouTube retry starts " + new Date(studio.youtube_upload_resume_at).toLocaleString(),
+  ].filter(Boolean);
+  $("#programming-timing").textContent = timing.join(" · ");
   const approvals = studio.content.filter(draft => draft.state === "review");
   $("#nav-approvals").hidden = !approvals.length;
   $("#nav-approvals").textContent = approvals.length;
