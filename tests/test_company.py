@@ -261,14 +261,61 @@ class CompanyTests(unittest.TestCase):
             company.hold_outdated_editions(conn, now)
             self.assertEqual(conn.execute("SELECT state FROM content WHERE id=?", (identity,)).fetchone()[0], "approved")
 
+    def test_automatic_youtube_queue_preserves_order_and_spacing_during_cooldown(self):
+        resume = "2035-01-01T00:00:00+00:00"
+        approved = '{"title":"A test edition","caption":"A fact","scenes":["A fact"],"hashtags":[]}'
+        identities = []
+        with store.db() as conn:
+            conn.execute("INSERT INTO settings VALUES (?,?)", (main.YOUTUBE_RESUME_KEY, resume))
+            conn.execute("INSERT INTO settings VALUES ('paused','1')")
+        with patch.dict(os.environ, {"ENABLE_PUBLISHING": "1"}), \
+                patch.object(company, "connection_ready", side_effect=lambda platform: platform == "youtube"):
+            for hour in (0, 2, 4, 6):
+                slot = f"2034-12-31T{hour:02}:00:00+00:00"
+                with store.db() as conn:
+                    identity = company.insert_campaign(conn, company.Campaign(), slot)
+                    now = store.timestamp()
+                    conn.execute("""INSERT INTO content
+                        (id,brand,topic,format,provider,brief,sources,state,created_at,updated_at,draft)
+                        VALUES (?,'FanSignal','Test','vertical','company','Test','[]','approved',?,?,?)""",
+                        (identity, now, now, approved))
+                    conn.execute("UPDATE campaign SET content_id=? WHERE id=?", (identity, identity))
+                company.publishing({"id": identity, "content_id": identity, "daily_key": slot, "format": "vertical"}, {})
+                if hour == 0:
+                    held = identity
+                    with store.db() as conn:
+                        conn.execute("UPDATE content SET state='review' WHERE id=?", (held,))
+                else:
+                    identities.append(identity)
+        with store.db() as conn:
+            rows = conn.execute("SELECT content_id,due_at FROM delivery WHERE content_id<>? ORDER BY due_at",
+                                (held,)).fetchall()
+            record = conn.execute("SELECT * FROM content WHERE id=?", (identities[0],)).fetchone()
+        self.assertEqual([tuple(row) for row in rows], list(zip(identities, [
+            resume, "2035-01-01T02:00:00+00:00", "2035-01-01T04:00:00+00:00",
+        ])))
+        with patch.object(main, "deliver", return_value="video-id"), \
+                patch.object(main, "timestamp", return_value="2035-01-01T00:05:00+00:00"):
+            main.run_delivery(record, "youtube")
+        with store.db() as conn:
+            remaining = conn.execute("SELECT due_at FROM delivery WHERE state='scheduled' AND content_id<>? ORDER BY due_at",
+                                     (held,)).fetchall()
+            self.assertEqual(conn.execute("SELECT due_at FROM delivery WHERE content_id=?", (held,)).fetchone()[0], resume)
+        self.assertEqual([row[0] for row in remaining], ["2035-01-01T02:05:00+00:00", "2035-01-01T04:05:00+00:00"])
+
     def test_scheduled_editions_are_idempotent_per_two_hour_slot(self):
         controls = self.client.put("/api/company/controls", json={"daily": True, "mode": "autopilot"})
         self.assertTrue(controls.json()["daily"])
+        with store.db() as conn:
+            conn.execute("INSERT INTO settings VALUES (?,?)",
+                         (main.YOUTUBE_RESUME_KEY, "2035-01-01T02:00:00+00:00"))
         for when in ("2026-01-01T00:15:00+00:00", "2026-01-01T01:59:59+00:00",
                      "2026-01-01T02:00:00+00:00"):
             with patch.object(company, "timestamp", return_value=when):
                 company.tick(self.config)
-        state = self.client.get("/api/studio").json()
+        with patch.object(company, "timestamp", return_value="2026-01-01T02:00:00+00:00"):
+            state = self.client.get("/api/studio").json()
+        self.assertEqual(state["company"]["next_research_at"], "2026-01-01T04:00:00+00:00")
         slots = {row["daily_key"] for row in state["company"]["campaigns"]}
         self.assertEqual(slots, {"2026-01-01T00:00:00+00:00", "2026-01-01T02:00:00+00:00"})
 

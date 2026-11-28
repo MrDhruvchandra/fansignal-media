@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import re
 import time
+from datetime import datetime
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -27,6 +28,29 @@ YOUTUBE_RESUME_KEY = "youtube_upload_resume_at"
 def youtube_resume_at(conn, now):
     row = conn.execute("SELECT value FROM settings WHERE key=? AND value>?", (YOUTUBE_RESUME_KEY, now)).fetchone()
     return row["value"] if row else None
+
+
+def pace_youtube_queue(conn, earliest, interval):
+    # Only automatic editions use the two-hour cadence. Manual uploads keep their requested times.
+    last = conn.execute("""SELECT max(delivery.updated_at) FROM delivery
+        JOIN campaign ON campaign.content_id=delivery.content_id
+        WHERE delivery.platform='youtube' AND delivery.state='published'
+        AND campaign.daily_key IS NOT NULL""").fetchone()[0]
+    available = datetime.fromisoformat(earliest)
+    if last:
+        available = max(available, datetime.fromisoformat(last) + interval)
+    waiting = conn.execute("""SELECT delivery.content_id, delivery.due_at FROM delivery
+        JOIN campaign ON campaign.content_id=delivery.content_id
+        JOIN content ON content.id=delivery.content_id
+        WHERE content.state='approved' AND delivery.platform='youtube' AND delivery.state='scheduled'
+        AND campaign.daily_key IS NOT NULL ORDER BY delivery.rowid""").fetchall()
+    for content_id, due in waiting:
+        requested = datetime.fromisoformat(due)
+        slot = max(available, requested)
+        if slot > requested:
+            conn.execute("UPDATE delivery SET due_at=? WHERE content_id=? AND platform='youtube'",
+                         (slot.isoformat(timespec="seconds"), content_id))
+        available = slot + interval
 
 
 def check_youtube_upload_limit(response):

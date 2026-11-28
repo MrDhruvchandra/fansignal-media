@@ -20,8 +20,8 @@ from .creation import StudioError, cloud_ready, create_draft, ffmpeg, render
 from .editorial_media import credited_caption
 from .models import Approval, Draft, Pause, Request, Schedule
 from .publishing import (
-    YOUTUBE_RESUME_KEY, PublishUncertain, YouTubeUploadLimit, connection_ready, deliver, media_signature,
-    youtube_resume_at,
+    YOUTUBE_LIMIT_MESSAGE, YOUTUBE_RESUME_KEY, PublishUncertain, YouTubeUploadLimit,
+    connection_ready, deliver, media_signature, pace_youtube_queue, youtube_resume_at,
 )
 from .store import db, initialize, paused, timestamp
 
@@ -68,7 +68,7 @@ def next_job():
                         AND campaign.daily_key IS NOT NULL AND recent.updated_at>?
                     )
                 )
-                ORDER BY due_at LIMIT 1""",
+                ORDER BY due_at, rowid LIMIT 1""",
                 (now, youtube_resume_at(conn, now), company.APPROVAL_EVENT, recent_cutoff))
             if delivery:
                 content = conn.execute("SELECT * FROM content WHERE id=?", (delivery["content_id"],)).fetchone()
@@ -113,16 +113,18 @@ def run_delivery(record, platform):
         remote_id = deliver(record, platform)
         state, error = "published", None
     except YouTubeUploadLimit as exception:
-        resume = company.after(24 * 3600)
+        now = timestamp()
         with db() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            resume = max(company.after(24 * 3600), youtube_resume_at(conn, now) or now)
             conn.execute("""INSERT INTO settings (key,value) VALUES (?,?)
                 ON CONFLICT(key) DO UPDATE SET value=max(settings.value,excluded.value)""",
                 (YOUTUBE_RESUME_KEY, resume))
             conn.execute("""UPDATE delivery SET state='scheduled',due_at=max(due_at,?),error=?,updated_at=?
                 WHERE platform='youtube' AND
                 (state='scheduled' OR (content_id=? AND state='publishing'))""",
-                (resume, str(exception), timestamp(), record["id"]))
+                (resume, str(exception), now, record["id"]))
+            pace_youtube_queue(conn, resume, company.RESEARCH_INTERVAL)
         return
     except PublishUncertain as exception:
         state, error = "uncertain", str(exception)
@@ -132,9 +134,12 @@ def run_delivery(record, platform):
         LOG.error("Unexpected publishing error for %s", platform)
         state, error = "uncertain", "Check the platform for an upload before trying again."
     with db() as conn:
+        now = timestamp()
         conn.execute("""UPDATE delivery SET state=?, error=?, remote_id=?, updated_at=?
                         WHERE content_id=? AND platform=?""",
-                     (state, error, remote_id, timestamp(), record["id"], platform))
+                     (state, error, remote_id, now, record["id"], platform))
+        if state == "published" and platform == "youtube":
+            pace_youtube_queue(conn, now, company.RESEARCH_INTERVAL)
 
 
 def worker(stop):
@@ -157,6 +162,15 @@ def worker(stop):
 async def lifespan(_app):
     initialize()
     company.initialize()
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        now = timestamp()
+        resume = youtube_resume_at(conn, now)
+        if resume:
+            conn.execute("""UPDATE delivery SET due_at=?,error=?
+                WHERE platform='youtube' AND state='scheduled' AND due_at<?""",
+                (resume, YOUTUBE_LIMIT_MESSAGE, resume))
+        pace_youtube_queue(conn, resume or now, company.RESEARCH_INTERVAL)
     stop = threading.Event()
     threads = [threading.Thread(target=target, args=(stop,), daemon=True) for target in (worker, company.work)]
     for thread in threads:
@@ -386,21 +400,28 @@ def schedule(content_id: str, payload: Schedule):
             raise HTTPException(409, "Approve this draft before scheduling it.")
         if Draft.model_validate_json(record["draft"]).upload_sound:
             raise HTTPException(409, "Add the sound in the platform's upload editor before posting.")
+        now = timestamp()
+        resume = youtube_resume_at(conn, now)
         for platform in platforms:
             if platform == "youtube" and record["format"] != "vertical":
                 raise HTTPException(422, "YouTube requires the vertical video format.")
             if not enabled("ENABLE_PUBLISHING") or not connection_ready(platform):
                 raise HTTPException(409, f"Enable publishing and configure {platform.title()} first.")
+            hold = resume if platform == "youtube" else None
+            platform_due = max(due, hold) if hold else due
             result = conn.execute("""INSERT INTO delivery
-                                     (content_id, platform, state, due_at, updated_at)
-                                     VALUES (?, ?, 'scheduled', ?, ?)
+                                     (content_id, platform, state, due_at, updated_at, error)
+                                     VALUES (?, ?, 'scheduled', ?, ?, ?)
                                      ON CONFLICT(content_id, platform) DO UPDATE
                                      SET state='scheduled', due_at=excluded.due_at,
-                                         updated_at=excluded.updated_at, error=NULL
+                                         updated_at=excluded.updated_at, error=excluded.error
                                      WHERE delivery.state IN ('failed', 'scheduled', 'cancelled')""",
-                                  (content_id, platform, due, timestamp()))
+                                  (content_id, platform, platform_due, now,
+                                   YOUTUBE_LIMIT_MESSAGE if hold and due < hold else None))
             if not result.rowcount:
                 raise HTTPException(409, f"Check the existing {platform.title()} delivery before rescheduling.")
+        if "youtube" in platforms:
+            pace_youtube_queue(conn, resume or now, company.RESEARCH_INTERVAL)
         return serialize(conn, record)
 
 

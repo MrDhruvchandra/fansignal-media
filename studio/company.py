@@ -16,7 +16,7 @@ from .fresh_media import FreshPhotoUnavailable, SUBJECTS
 from .creation import StudioError, cloud_ready, render
 from .editorial_media import media_credits, photos_for
 from .models import Approval, Draft
-from .publishing import connection_ready, metrics, youtube_resume_at
+from .publishing import YOUTUBE_LIMIT_MESSAGE, connection_ready, metrics, pace_youtube_queue, youtube_resume_at
 from .research import BEATS, MARKETS, NEWS_DAYS, evidence_library, fresh_story, gather
 from .store import db, paused, reserve_cloud_call, timestamp
 
@@ -619,11 +619,14 @@ def publishing(job, data):
                             WHERE id=?""", (after(60), job["id"]))
             return "Media is ready. Connect a publishing account and enable distribution."
         now = timestamp()
-        youtube_due = youtube_resume_at(conn, now) or now
+        resume = youtube_resume_at(conn, now)
         conn.executemany("""INSERT OR IGNORE INTO delivery
-            (content_id, platform, state, due_at, updated_at) VALUES (?,?,'scheduled',?,?)""",
-            [(job["content_id"], platform, youtube_due if platform == "youtube" else now, now)
+            (content_id, platform, state, due_at, updated_at, error) VALUES (?,?,'scheduled',?,?,?)""",
+            [(job["content_id"], platform, (resume or now) if platform == "youtube" else now, now,
+              YOUTUBE_LIMIT_MESSAGE if platform == "youtube" and resume else None)
              for platform in channels])
+        if "youtube" in channels and job["daily_key"]:
+            pace_youtube_queue(conn, resume or now, RESEARCH_INTERVAL)
         conn.execute("UPDATE campaign SET state='waiting_delivery',next_at=? WHERE id=?",
                      (after(12), job["id"]))
     return "Delivery queued for " + ", ".join(platform.title() for platform in channels) + "."
@@ -774,6 +777,12 @@ def follow_pending(conn, job):
                          ("Check delivery results in the dashboard.", job["id"]))
 
 
+def research_slot(now):
+    seconds = int(RESEARCH_INTERVAL.total_seconds())
+    elapsed = int(datetime.fromisoformat(now).timestamp())
+    return datetime.fromtimestamp(elapsed - elapsed % seconds, timezone.utc)
+
+
 def tick(config):
     now = timestamp()
     with db() as conn:
@@ -782,10 +791,7 @@ def tick(config):
             return
         controls = current_controls(conn)
         if controls["daily"]:
-            current = datetime.fromisoformat(now)
-            seconds = RESEARCH_INTERVAL.total_seconds()
-            slot = datetime.fromtimestamp(current.timestamp() // seconds * seconds, timezone.utc)
-            key = slot.isoformat(timespec="seconds")
+            key = research_slot(now).isoformat(timespec="seconds")
             existing = conn.execute("""SELECT 1 FROM campaign
                 WHERE daily_key=? OR (daily_key=? AND created_at>=?) LIMIT 1""",
                 (key, key[:10], key)).fetchone()
@@ -895,10 +901,15 @@ def snapshot(conn):
     last_research = json.loads(research_row["value"]) if research_row else None
     if last_research and last_research["at"] < after(-30 * 86400):
         last_research = None
+    controls = current_controls(conn)
+    next_research = None
+    if config and controls["daily"] and not paused(conn):
+        next_research = (research_slot(timestamp()) + RESEARCH_INTERVAL).isoformat(timespec="seconds")
     return {"name": setting("COMPANY_NAME", "FanSignal Media"), "paperclip": bool(config),
             "paperclip_url": config["url"] if config else None,
             "model": setting("COMPANY_MODEL", setting("OLLAMA_MODEL", "qwen3:8b")),
-        "controls": current_controls(conn), "schedule_minutes": int(RESEARCH_INTERVAL.total_seconds() // 60),
+            "controls": controls, "schedule_minutes": int(RESEARCH_INTERVAL.total_seconds() // 60),
+            "next_research_at": next_research,
         "markets": {key: value[0] for key, value in MARKETS.items()},
             "beats": {key: value["label"] for key, value in BEATS.items()},
             "agents": {key: value[0] for key, value in paperclip.STAGES.items()},
