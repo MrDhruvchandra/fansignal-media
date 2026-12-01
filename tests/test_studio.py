@@ -3,12 +3,14 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from studio import creation, main, store
+from studio import creation, main, publishing, store
 
 
 EXAMPLE = {
@@ -19,6 +21,17 @@ EXAMPLE = {
     "sources": ["https://example.org/reference"],
 }
 APPROVAL = {"facts": True, "original": True, "rights": True}
+
+
+class YouTubePublishingTests(unittest.TestCase):
+    def test_revoked_refresh_token_reports_reconnection_before_upload(self):
+        def oauth(request):
+            self.assertEqual(request.url.host, "oauth2.googleapis.com")
+            return httpx.Response(400, json={"error": "invalid_grant"})
+
+        with httpx.Client(transport=httpx.MockTransport(oauth)) as client:
+            with self.assertRaisesRegex(creation.StudioError, "Reconnect the channel"):
+                publishing.youtube(client, {"id": "draft"}, SimpleNamespace(upload_sound=None), "")
 
 
 class StudioTests(unittest.TestCase):
