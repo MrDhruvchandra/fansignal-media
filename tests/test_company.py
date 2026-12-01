@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from studio import company, creation, main, pop_history, store
+from studio import company, creation, main, paperclip_interaction, pop_history, store
 from studio.research import evidence_library
 
 
@@ -72,6 +72,38 @@ class CompanyTests(unittest.TestCase):
         self.assertEqual(self.client.get(draft["asset"]).status_code, 200)
         roles = [call.args[1]["stage"] for call in self.assignment.call_args_list]
         self.assertEqual(roles, list(company.STAGES)[:-1])
+
+    def test_paperclip_board_task_links_one_review_only_campaign(self):
+        issue = {"id": "board-task", "identifier": "FAN-72", "originKind": "manual",
+                 "createdByUserId": "board-user", "description": "Create a Short about Elton John."}
+        for _ in range(2):
+            reply = paperclip_interaction.task_reply(issue, {}, None, None)
+            self.assertIn("need your approval", reply)
+        with store.db() as conn:
+            campaigns = conn.execute("SELECT * FROM campaign").fetchall()
+        self.assertEqual(len(campaigns), 1)
+        self.assertEqual(campaigns[0]["issue_id"], issue["id"])
+        self.assertEqual(campaigns[0]["forced_review"], 1)
+        self.assertIsNone(campaigns[0]["daily_key"])
+
+    def test_paperclip_chat_answers_status_and_deduplicates_a_draft_request(self):
+        chat = {"id": "chat", "conversationAgentId": "agent-production"}
+        message = {"id": "msg-1", "body": "What are you working on?"}
+        reply = paperclip_interaction.task_reply(chat, {}, message, None)
+        self.assertIn("No campaigns are in progress", reply)
+        message["body"] = "Create a Reel about Elton John."
+        self.assertNotIn("queued", paperclip_interaction.task_reply(chat, {"interactionMode": "ask"}, message, None))
+        for _ in range(2):
+            self.assertIn("queued", paperclip_interaction.task_reply(chat, {}, message, None))
+        with store.db() as conn:
+            rows = conn.execute("SELECT issue_id, forced_review, paperclip_message_id FROM campaign").fetchall()
+        self.assertEqual([tuple(row) for row in rows], [(None, 1, "msg-1")])
+
+    def test_paperclip_chat_requires_a_clear_content_brief(self):
+        for text in ("Hi", "Don't make a Short about BTS.", "Create a long-form video about BTS.",
+                     "Create a video", "Should we make a Short about BTS?"):
+            with self.subTest(text=text):
+                self.assertIsNone(paperclip_interaction.content_brief(text))
 
     def test_manual_review_resumes_distribution(self):
         response = self.client.post("/api/company/campaigns", json={

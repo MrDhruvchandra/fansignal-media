@@ -85,6 +85,10 @@ def initialize():
         columns = {column["name"] for column in conn.execute("PRAGMA table_info(campaign)")}
         if "series" not in columns:
             conn.execute("ALTER TABLE campaign ADD COLUMN series TEXT")
+        if "paperclip_message_id" not in columns:
+            conn.execute("ALTER TABLE campaign ADD COLUMN paperclip_message_id TEXT")
+        conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS campaign_paperclip_message
+                        ON campaign(paperclip_message_id) WHERE paperclip_message_id IS NOT NULL""")
         conn.execute("UPDATE campaign SET state='ready' WHERE state='running'")
 
 
