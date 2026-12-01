@@ -1,5 +1,6 @@
 import json
 import secrets
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -18,6 +19,9 @@ STAGES = {
     "publishing": ("Distribution Agent", "general", "Schedule approved output to YouTube and Instagram."),
     "analytics": ("Audience Analyst", "researcher", "Refresh views and use performance in future programming."),
 }
+
+
+APPROVAL_MONITOR = "FanSignal approval"
 
 
 class PaperclipError(Exception):
@@ -185,9 +189,27 @@ def assign(config, job):
     })
 
 
-def finish(issue_id, status, note):
-    if issue_id:
-        request("PATCH", f"/issues/{issue_id}", json={"status": status, "comment": note})
+def finish(issue_id, status, note=None):
+    if not issue_id:
+        return
+    path = f"/issues/{issue_id}"
+    update = {"status": status}
+    if note:
+        update["comment"] = note
+    if status == "in_review":
+        issue = request("GET", path)
+        policy = issue.get("executionPolicy") or {}
+        monitor = policy.get("monitor") or {}
+        if issue.get("assigneeAgentId") and not issue.get("assigneeUserId") and (
+            not monitor or monitor.get("serviceName") == APPROVAL_MONITOR
+        ):
+            check_at = datetime.now(timezone.utc) + timedelta(hours=1)
+            update["executionPolicy"] = {**policy, "monitor": {
+                "kind": "external_service", "serviceName": APPROVAL_MONITOR,
+                "nextCheckAt": check_at.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                "notes": "Check the draft's approval state in the FanSignal dashboard.",
+            }}
+    request("PATCH", path, json=update)
 
 
 if __name__ == "__main__":

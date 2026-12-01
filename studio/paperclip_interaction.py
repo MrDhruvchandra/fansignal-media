@@ -126,6 +126,10 @@ def run_agent(stage):
         if job and job["stage"] == stage and job["state"] == "awaiting_agent":
             company.authenticated_wake(stage, company.Wake(
                 runId=run_id, agentId=agent_id, context={"issueId": issue_id}), f"Bearer {config['secret']}")
+        if (job and job["state"] == "waiting_approval"
+                and context.get("wakeReason") == "issue_monitor_due"
+                and context.get("serviceName") == paperclip.APPROVAL_MONITOR):
+            paperclip.finish(issue_id, "in_review")
         if job and not comment_id:
             return
         issue = client.get(f"issues/{issue_id}").raise_for_status().json()

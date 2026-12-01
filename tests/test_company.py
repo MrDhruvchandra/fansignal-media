@@ -13,6 +13,27 @@ from studio.research import evidence_library
 APPROVAL = {"facts": True, "original": True, "rights": True}
 
 
+class PaperclipReviewTests(unittest.TestCase):
+    def test_studio_approval_registers_an_external_review_check(self):
+        policy = {"mode": "normal", "stages": [], "commentRequired": False}
+        with patch.object(company.paperclip, "request", return_value={
+            "assigneeAgentId": "editor", "executionPolicy": policy,
+        }) as request:
+            company.paperclip.finish("test-issue", "in_review", "Review this draft in FanSignal.")
+        update = request.call_args.kwargs["json"]
+        self.assertEqual(update["status"], "in_review")
+        self.assertEqual(update["executionPolicy"]["monitor"]["serviceName"], company.paperclip.APPROVAL_MONITOR)
+        self.assertFalse(update["executionPolicy"]["commentRequired"])
+        self.assertNotIn("monitor", policy)
+
+    def test_existing_review_check_is_preserved(self):
+        with patch.object(company.paperclip, "request", return_value={
+            "assigneeAgentId": "editor", "executionPolicy": {"monitor": {"serviceName": "Other service"}},
+        }) as request:
+            company.paperclip.finish("test-issue", "in_review")
+        self.assertEqual(request.call_args.kwargs["json"], {"status": "in_review"})
+
+
 class CompanyTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
