@@ -39,6 +39,16 @@ Use `.venv/bin/python` in place of the Windows Python path on macOS or Linux and
 
 On Windows, runtime state is stored in `%LOCALAPPDATA%/AgenticContentStudio` by default. Set `STUDIO_DATA` to change the location. Run one studio server for each data directory. Keep both services running and the machine awake for scheduled work. Overdue deliveries resume when both services are available again.
 
+### Chat and tasks in local Paperclip
+
+When Paperclip and FanSignal run on the same machine, enable the local Process adapter after provisioning the company and starting the studio.
+
+```powershell
+.\.venv\Scripts\python.exe -m studio.paperclip_interaction configure
+```
+
+In Paperclip **Chat**, ask a FanSignal editorial agent for the current campaign status. To request a draft from Chat or **New task**, use a brief such as `Create a Short about Elton John’s first US number one.` Assign new tasks to a FanSignal editorial agent. FanSignal takes the draft to its approval queue.
+
 ## How a campaign runs
 
 ```mermaid

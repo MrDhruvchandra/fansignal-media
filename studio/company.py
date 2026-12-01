@@ -85,6 +85,12 @@ def initialize():
         columns = {column["name"] for column in conn.execute("PRAGMA table_info(campaign)")}
         if "series" not in columns:
             conn.execute("ALTER TABLE campaign ADD COLUMN series TEXT")
+        if "dispatch_generation" not in columns:
+            conn.execute("ALTER TABLE campaign ADD COLUMN dispatch_generation INTEGER NOT NULL DEFAULT 0")
+        if "paperclip_message_id" not in columns:
+            conn.execute("ALTER TABLE campaign ADD COLUMN paperclip_message_id TEXT")
+        conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS campaign_paperclip_message
+                        ON campaign(paperclip_message_id) WHERE paperclip_message_id IS NOT NULL""")
         conn.execute("UPDATE campaign SET state='ready' WHERE state='running'")
 
 
@@ -772,7 +778,11 @@ def dispatch(config, job):
             with db() as conn:
                 conn.execute("UPDATE campaign SET issue_id=?,issue_label=? WHERE id=?", (issue_id, label, job["id"]))
             job.update({"issue_id": issue_id, "issue_label": label})
-        paperclip.assign(config, job)
+        if paperclip.assign(config, job) is False:
+            with db() as conn:
+                conn.execute("""UPDATE campaign SET attempts=attempts-1,next_at=?
+                                WHERE id=? AND state='awaiting_agent' AND stage=?""",
+                             (after(3), job["id"], job["stage"]))
     except paperclip.PaperclipError as error:
         with db() as conn:
             conn.execute("""UPDATE campaign SET next_at=?,error=? WHERE id=?
@@ -850,7 +860,8 @@ def tick(config):
         with db() as conn:
             conn.execute("""UPDATE campaign SET state='blocked',board_sync='blocked',error=?,updated_at=?
                 WHERE id=? AND state IN ('queued','awaiting_agent')""",
-                ("Paperclip did not acknowledge this assignment. Retry after checking its agent and callback.", now, due["id"]))
+                (due["error"] or "Paperclip did not acknowledge this assignment. Retry after checking its agent and callback.",
+                 now, due["id"]))
     if sync:
         try:
             paperclip.finish(sync["issue_id"], sync["board_sync"],
@@ -886,6 +897,7 @@ def work(stop):
 
 def retry(campaign_id):
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         job = conn.execute("SELECT * FROM campaign WHERE id=? AND state='blocked'", (campaign_id,)).fetchone()
         if not job:
             return False
@@ -895,6 +907,7 @@ def retry(campaign_id):
             if uncertain:
                 return False
             conn.execute("DELETE FROM delivery WHERE content_id=? AND state='failed'", (job["content_id"],))
+        conn.execute("UPDATE campaign SET dispatch_generation=dispatch_generation+1 WHERE id=?", (campaign_id,))
         transition(conn, job, job["stage"])
         return True
 

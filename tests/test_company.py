@@ -6,11 +6,56 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from studio import company, creation, main, pop_history, store
+from studio import company, creation, main, paperclip_interaction, pop_history, store
 from studio.research import evidence_library
 
 
 APPROVAL = {"facts": True, "original": True, "rights": True}
+
+
+class PaperclipHandoffTests(unittest.TestCase):
+    job = {"id": "job", "stage": "strategy", "issue_id": "task", "attempts": 0, "payload": "{}"}
+    config = {"agents": {"strategy": "strategist"}}
+
+    def test_assignment_records_the_studio_follow_up_before_waking_the_agent(self):
+        with patch.object(company.paperclip, "request", side_effect=[
+            {"assigneeAgentId": "researcher", "executionRunId": None}, {}, {"status": "queued"},
+        ]) as request:
+            self.assertTrue(company.paperclip.assign(self.config, self.job))
+        change, wake = request.call_args_list[1:]
+        update = change.kwargs["json"]
+        self.assertEqual(update["status"], "in_progress")
+        self.assertEqual(update["assigneeAgentId"], "strategist")
+        self.assertEqual(update["executionPolicy"]["monitor"]["serviceName"], company.paperclip.CAMPAIGN_MONITOR)
+        self.assertEqual(wake.kwargs["json"]["payload"]["issueId"], "task")
+
+    def test_assignment_waits_for_the_previous_agent_to_finish(self):
+        with patch.object(company.paperclip, "request", return_value={
+            "assigneeAgentId": "researcher", "executionRunId": "research-run",
+        }) as request:
+            self.assertFalse(company.paperclip.assign(self.config, self.job))
+        request.assert_called_once_with("GET", "/issues/task")
+
+
+class PaperclipReviewTests(unittest.TestCase):
+    def test_studio_approval_registers_an_external_review_check(self):
+        policy = {"mode": "normal", "stages": [], "commentRequired": False}
+        with patch.object(company.paperclip, "request", return_value={
+            "assigneeAgentId": "editor", "executionPolicy": policy,
+        }) as request:
+            company.paperclip.finish("test-issue", "in_review", "Review this draft in FanSignal.")
+        update = request.call_args.kwargs["json"]
+        self.assertEqual(update["status"], "in_review")
+        self.assertEqual(update["executionPolicy"]["monitor"]["serviceName"], company.paperclip.APPROVAL_MONITOR)
+        self.assertFalse(update["executionPolicy"]["commentRequired"])
+        self.assertNotIn("monitor", policy)
+
+    def test_existing_review_check_is_preserved(self):
+        with patch.object(company.paperclip, "request", return_value={
+            "assigneeAgentId": "editor", "executionPolicy": {"monitor": {"serviceName": "Other service"}},
+        }) as request:
+            company.paperclip.finish("test-issue", "in_review")
+        self.assertEqual(request.call_args.kwargs["json"], {"status": "in_review"})
 
 
 class CompanyTests(unittest.TestCase):
@@ -72,6 +117,61 @@ class CompanyTests(unittest.TestCase):
         self.assertEqual(self.client.get(draft["asset"]).status_code, 200)
         roles = [call.args[1]["stage"] for call in self.assignment.call_args_list]
         self.assertEqual(roles, list(company.STAGES)[:-1])
+
+    def test_campaign_retry_uses_a_new_assignment_key_for_the_same_stage(self):
+        with store.db() as conn:
+            identity = company.insert_campaign(conn, company.Campaign())
+            conn.execute("UPDATE campaign SET stage='strategy',state='blocked',attempts=5 WHERE id=?", (identity,))
+            prior = dict(conn.execute("SELECT * FROM campaign WHERE id=?", (identity,)).fetchone())
+        self.assertTrue(company.retry(identity))
+        with store.db() as conn:
+            retried = dict(conn.execute("SELECT * FROM campaign WHERE id=?", (identity,)).fetchone())
+        self.assertEqual(retried["stage"], prior["stage"])
+        self.assertEqual(retried["attempts"], 0)
+        self.assertNotEqual(company.paperclip.assignment_key(retried),
+                            company.paperclip.assignment_key({**prior, "attempts": 0}))
+
+    def test_paperclip_board_task_links_one_review_only_campaign(self):
+        issue = {"id": "board-task", "identifier": "FAN-72", "originKind": "manual",
+                 "createdByUserId": "board-user", "description": "Create a Short about Elton John."}
+        for _ in range(2):
+            reply = paperclip_interaction.task_reply(issue, {}, None, None)
+            self.assertIn("need your approval", reply)
+        with store.db() as conn:
+            campaigns = conn.execute("SELECT * FROM campaign").fetchall()
+        self.assertEqual(len(campaigns), 1)
+        self.assertEqual(campaigns[0]["issue_id"], issue["id"])
+        self.assertEqual(campaigns[0]["forced_review"], 1)
+        self.assertIsNone(campaigns[0]["daily_key"])
+        self.assertIn("Audience Researcher", paperclip_interaction.campaign_status(campaigns[0]))
+
+    def test_paperclip_interactive_adapter_configures_a_single_agent(self):
+        with patch.object(company.paperclip, "request") as request:
+            paperclip_interaction.configure(["production"])
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(request.call_args.args, ("PATCH", "/agents/agent-production"))
+        adapter = request.call_args.kwargs["json"]
+        self.assertEqual(adapter["adapterType"], "process")
+        self.assertEqual(adapter["adapterConfig"]["args"][-2:], ["studio.paperclip_interaction", "production"])
+
+    def test_paperclip_chat_answers_status_and_deduplicates_a_draft_request(self):
+        chat = {"id": "chat", "conversationAgentId": "agent-production"}
+        message = {"id": "msg-1", "body": "What are you working on?"}
+        reply = paperclip_interaction.task_reply(chat, {}, message, None)
+        self.assertIn("No campaigns are in progress", reply)
+        message["body"] = "Create a Reel about Elton John."
+        self.assertNotIn("queued", paperclip_interaction.task_reply(chat, {"interactionMode": "ask"}, message, None))
+        for _ in range(2):
+            self.assertIn("queued", paperclip_interaction.task_reply(chat, {}, message, None))
+        with store.db() as conn:
+            rows = conn.execute("SELECT issue_id, forced_review, paperclip_message_id FROM campaign").fetchall()
+        self.assertEqual([tuple(row) for row in rows], [(None, 1, "msg-1")])
+
+    def test_paperclip_chat_requires_a_clear_content_brief(self):
+        for text in ("Hi", "Don't make a Short about BTS.", "Create a long-form video about BTS.",
+                     "Create a video", "Should we make a Short about BTS?"):
+            with self.subTest(text=text):
+                self.assertIsNone(paperclip_interaction.content_brief(text))
 
     def test_manual_review_resumes_distribution(self):
         response = self.client.post("/api/company/campaigns", json={

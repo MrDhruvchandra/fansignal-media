@@ -1,5 +1,6 @@
 import json
 import secrets
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -18,6 +19,10 @@ STAGES = {
     "publishing": ("Distribution Agent", "general", "Schedule approved output to YouTube and Instagram."),
     "analytics": ("Audience Analyst", "researcher", "Refresh views and use performance in future programming."),
 }
+
+
+APPROVAL_MONITOR = "FanSignal approval"
+CAMPAIGN_MONITOR = "FanSignal campaign"
 
 
 class PaperclipError(Exception):
@@ -171,23 +176,61 @@ def prepare_issue(config, job):
 
 def assignment_key(job):
     key = f"fansignal-{job['id']}-{job['stage']}-{job['attempts']}"
+    generation = job.get("dispatch_generation", 0)
+    if generation:
+        key += f"-retry-{generation}"
     round_number = len(json.loads(job["payload"]).get("photo_failures", []))
     return f"{key}-photo-{round_number}" if round_number else key
 
 
+def monitor_update(issue, service):
+    policy = issue.get("executionPolicy") or {}
+    monitor = policy.get("monitor") or {}
+    if issue.get("assigneeUserId") or (monitor and monitor.get("serviceName") not in {
+        APPROVAL_MONITOR, CAMPAIGN_MONITOR,
+    }):
+        return {}
+    check_at = datetime.now(timezone.utc) + timedelta(hours=1)
+    note = ("Check the draft's approval state in the FanSignal dashboard."
+            if service == APPROVAL_MONITOR else "Check the FanSignal campaign's current stage.")
+    return {"executionPolicy": {**policy, "monitor": {
+        "kind": "external_service", "serviceName": service,
+        "nextCheckAt": check_at.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "notes": note,
+    }}}
+
+
 def assign(config, job):
     agent = config["agents"][job["stage"]]
-    request("PATCH", f"/issues/{job['issue_id']}", json={"status": "todo", "assigneeAgentId": agent})
-    request("POST", f"/agents/{agent}/wakeup", json={
+    path = f"/issues/{job['issue_id']}"
+    issue = request("GET", path)
+    if issue.get("assigneeAgentId") != agent and (issue.get("executionRunId") or issue.get("checkoutRunId")):
+        return False
+    update = {"status": "in_progress", "assigneeAgentId": agent, **monitor_update(issue, CAMPAIGN_MONITOR)}
+    request("PATCH", path, json=update)
+    wake = request("POST", f"/agents/{agent}/wakeup", json={
         "source": "on_demand", "triggerDetail": "system",
         "payload": {"issueId": job["issue_id"]}, "reason": "FanSignal editorial assignment",
         "idempotencyKey": assignment_key(job),
     })
+    if wake and wake.get("status") == "skipped" and wake.get("reason") == "execution_reconciliation_required":
+        raise PaperclipError("Paperclip requires reconciliation of the previous agent run before it can start this stage.")
+    return True
 
 
-def finish(issue_id, status, note):
-    if issue_id:
-        request("PATCH", f"/issues/{issue_id}", json={"status": status, "comment": note})
+def finish(issue_id, status, note=None):
+    if not issue_id:
+        return
+    path = f"/issues/{issue_id}"
+    update = {"status": status}
+    if note:
+        update["comment"] = note
+    if status in {"in_progress", "in_review"}:
+        issue = request("GET", path)
+        if issue.get("assigneeAgentId"):
+            service = APPROVAL_MONITOR if status == "in_review" else CAMPAIGN_MONITOR
+            update.update(monitor_update(issue, service))
+    request("PATCH", path, json=update)
 
 
 if __name__ == "__main__":
