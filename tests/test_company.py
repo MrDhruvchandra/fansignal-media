@@ -85,6 +85,16 @@ class CompanyTests(unittest.TestCase):
         self.assertEqual(campaigns[0]["issue_id"], issue["id"])
         self.assertEqual(campaigns[0]["forced_review"], 1)
         self.assertIsNone(campaigns[0]["daily_key"])
+        self.assertIn("Audience Researcher", paperclip_interaction.campaign_status(campaigns[0]))
+
+    def test_paperclip_interactive_adapter_configures_a_single_agent(self):
+        with patch.object(company.paperclip, "request") as request:
+            paperclip_interaction.configure(["production"])
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(request.call_args.args, ("PATCH", "/agents/agent-production"))
+        adapter = request.call_args.kwargs["json"]
+        self.assertEqual(adapter["adapterType"], "process")
+        self.assertEqual(adapter["adapterConfig"]["args"][-2:], ["studio.paperclip_interaction", "production"])
 
     def test_paperclip_chat_answers_status_and_deduplicates_a_draft_request(self):
         chat = {"id": "chat", "conversationAgentId": "agent-production"}

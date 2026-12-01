@@ -71,7 +71,7 @@ def campaign_status(job=None):
         autopilot = controls["daily"] and not paused(conn)
     if job:
         label = job["issue_label"] or "A FanSignal campaign"
-        stage = company.STAGES[job["stage"]][0]
+        stage = paperclip.STAGES[job["stage"]][0]
         detail = job["review_reason"] or job["error"]
         state = job["state"].replace("_", " ")
         reply = f"{label} is {state} at the {stage} stage."
@@ -166,7 +166,7 @@ def configure(stages):
             "args": ["-X", "utf8", "-B", "-m", "studio.paperclip_interaction", stage],
             "cwd": str(ROOT), "timeoutSec": 30, "env": settings,
         }})
-        print(f"Configured {company.STAGES[stage][0]}.")
+        print(f"Configured {paperclip.STAGES[stage][0]}.")
 
 
 if __name__ == "__main__":
@@ -175,7 +175,7 @@ if __name__ == "__main__":
     parser.add_argument("stages", nargs="*")
     args = parser.parse_args()
     if args.operation == "configure":
-        if set(args.stages) - company.STAGES.keys():
+        if set(args.stages) - set(company.STAGES):
             parser.error("Unknown FanSignal stage.")
         configure(args.stages or company.STAGES)
     elif args.stages:
