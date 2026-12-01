@@ -13,6 +13,30 @@ from studio.research import evidence_library
 APPROVAL = {"facts": True, "original": True, "rights": True}
 
 
+class PaperclipHandoffTests(unittest.TestCase):
+    job = {"id": "job", "stage": "strategy", "issue_id": "task", "attempts": 0, "payload": "{}"}
+    config = {"agents": {"strategy": "strategist"}}
+
+    def test_assignment_records_the_studio_follow_up_before_waking_the_agent(self):
+        with patch.object(company.paperclip, "request", side_effect=[
+            {"assigneeAgentId": "researcher", "executionRunId": None}, {}, {"status": "queued"},
+        ]) as request:
+            self.assertTrue(company.paperclip.assign(self.config, self.job))
+        change, wake = request.call_args_list[1:]
+        update = change.kwargs["json"]
+        self.assertEqual(update["status"], "in_progress")
+        self.assertEqual(update["assigneeAgentId"], "strategist")
+        self.assertEqual(update["executionPolicy"]["monitor"]["serviceName"], company.paperclip.CAMPAIGN_MONITOR)
+        self.assertEqual(wake.kwargs["json"]["payload"]["issueId"], "task")
+
+    def test_assignment_waits_for_the_previous_agent_to_finish(self):
+        with patch.object(company.paperclip, "request", return_value={
+            "assigneeAgentId": "researcher", "executionRunId": "research-run",
+        }) as request:
+            self.assertFalse(company.paperclip.assign(self.config, self.job))
+        request.assert_called_once_with("GET", "/issues/task")
+
+
 class PaperclipReviewTests(unittest.TestCase):
     def test_studio_approval_registers_an_external_review_check(self):
         policy = {"mode": "normal", "stages": [], "commentRequired": False}
@@ -93,6 +117,19 @@ class CompanyTests(unittest.TestCase):
         self.assertEqual(self.client.get(draft["asset"]).status_code, 200)
         roles = [call.args[1]["stage"] for call in self.assignment.call_args_list]
         self.assertEqual(roles, list(company.STAGES)[:-1])
+
+    def test_campaign_retry_uses_a_new_assignment_key_for_the_same_stage(self):
+        with store.db() as conn:
+            identity = company.insert_campaign(conn, company.Campaign())
+            conn.execute("UPDATE campaign SET stage='strategy',state='blocked',attempts=5 WHERE id=?", (identity,))
+            prior = dict(conn.execute("SELECT * FROM campaign WHERE id=?", (identity,)).fetchone())
+        self.assertTrue(company.retry(identity))
+        with store.db() as conn:
+            retried = dict(conn.execute("SELECT * FROM campaign WHERE id=?", (identity,)).fetchone())
+        self.assertEqual(retried["stage"], prior["stage"])
+        self.assertEqual(retried["attempts"], 0)
+        self.assertNotEqual(company.paperclip.assignment_key(retried),
+                            company.paperclip.assignment_key({**prior, "attempts": 0}))
 
     def test_paperclip_board_task_links_one_review_only_campaign(self):
         issue = {"id": "board-task", "identifier": "FAN-72", "originKind": "manual",
