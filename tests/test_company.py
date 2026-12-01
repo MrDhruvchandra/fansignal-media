@@ -118,6 +118,17 @@ class CompanyTests(unittest.TestCase):
         roles = [call.args[1]["stage"] for call in self.assignment.call_args_list]
         self.assertEqual(roles, list(company.STAGES)[:-1])
 
+    def test_custom_fact_roundup_recovers_without_model_and_requires_approval(self):
+        with store.db() as conn:
+            identity = company.insert_campaign(conn, company.Campaign(prompt="create top 3 fact anout mj"))
+            job = conn.execute("SELECT * FROM campaign WHERE id=?", (identity,)).fetchone()
+        data = {"source": None, "market": "US", "language": "en"}
+        self.assertIn("3 verified facts", company.writer(job, data))
+        self.assertEqual(data["source"]["subject"], "Michael Jackson")
+        self.assertEqual(len(set(data["draft"]["scenes"])), 3)
+        self.assertTrue(data["source_urls"])
+        self.assertTrue(data["flags"])
+
     def test_campaign_retry_uses_a_new_assignment_key_for_the_same_stage(self):
         with store.db() as conn:
             identity = company.insert_campaign(conn, company.Campaign())

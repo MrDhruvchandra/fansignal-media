@@ -19,6 +19,7 @@ SUBJECTS = {
     "Taylor Swift": "Q26876",
     "Elton John": "Q2808",
     "Robert Downey Jr": "Q165219",
+    "Shakira": "Q34424",
     "Michael Jackson": "Q2831",
     "BTS": "Q13580495",
     "BLACKPINK": "Q25056945",

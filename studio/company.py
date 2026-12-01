@@ -189,9 +189,13 @@ def ai_json(messages, schema):
 def match_subject(job):
     prompt = job["prompt"].casefold()
     aliases = {
-        "michael-jackson": {"Michael Jackson": ("michael jackson", "king of pop", "moonwalk", "thriller")},
+        "michael-jackson": {"Michael Jackson": ("michael jackson", "mj", "king of pop", "moonwalk", "thriller")},
         "k-pop": {"BLACKPINK": ("blackpink", "black pink"), "BTS": ("bts", "bangtan")},
-        "celebrity": {"Taylor Swift": ("taylor swift", "swiftie", "midnights")},
+        "celebrity": {
+            "Taylor Swift": ("taylor swift", "swiftie", "midnights"),
+            "Robert Downey Jr": ("robert downey jr", "rdj"),
+            "Shakira": ("shakira", "sakira"),
+        },
     }
     for beat, names in aliases.items():
         for subject, words in names.items():
@@ -495,6 +499,36 @@ def source_short(source, language):
                  hashtags=[hashtag, "#FanHistory" if source["kind"] == "History" else "#PopNews"]), credited
 
 
+def write_fact_roundup(job, data):
+    request = re.search(r"\b([2-5])\s+facts?\s+(?:about|on|bout|anout)\b", job["prompt"], re.I)
+    if not request:
+        return None
+    beat, subject = match_subject(job)
+    if not subject:
+        return None
+    count = int(request[1])
+    language = data["language"]
+    references = [row for row in evidence_library() if row["subject"] == subject and row["kind"] == "History"]
+    with db() as conn:
+        used = {row[0] for row in conn.execute("SELECT source_key FROM campaign WHERE content_id IS NOT NULL")}
+    references.sort(key=lambda row: row["id"] in used)
+    scenes = list(dict.fromkeys(row[language] for row in references))[:count]
+    if len(scenes) < count:
+        raise StudioError(f"Only {len(scenes)} verified facts found for {subject}. Add sources for this brief.")
+    selected = [next(row for row in references if row[language] == text) for text in scenes]
+    urls = list(dict.fromkeys([*(row["url"] for row in selected), *json.loads(job["user_sources"])]))
+    title = f"{count} facts about {subject}" if language == "en" else f"{count} faits sur {subject}"
+    caption = "\n".join([*scenes, "", COPY[language]["label"], "Sources", *urls])[:1800]
+    copy = Draft(title=title, caption=caption, scenes=scenes,
+                 hashtags=["#" + re.sub(r"\W", "", subject), "#FanHistory", "#Shorts"])
+    data.update({"source": selected[0], "source_urls": urls, "draft": copy.model_dump(),
+                 "flags": ["Check the requested claims and source material before publishing."],
+                 "model": "Verified fact roundup"})
+    with db() as conn:
+        conn.execute("UPDATE campaign SET beat=?,source_key=? WHERE id=?", (beat, selected[0]["id"], job["id"]))
+    return f"Prepared {count} verified facts about {subject}."
+
+
 def writer(job, data):
     source = data["source"]
     language = data["language"]
@@ -507,6 +541,10 @@ def writer(job, data):
     source_urls = json.loads(job["user_sources"])
     flags = []
     requested_format = job["format"]
+    if prompt and requested_format == "vertical" and job["daily_key"] is None:
+        roundup = write_fact_roundup(job, data)
+        if roundup:
+            return roundup
     if not prompt and source and requested_format == "vertical":
         copy, cited_sources = source_short(source, language)
         data.update({"draft": copy.model_dump(), "source_urls": list(dict.fromkeys([*cited_sources, *source_urls])),
