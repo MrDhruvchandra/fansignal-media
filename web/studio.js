@@ -5,7 +5,8 @@ const titles = {studio: "Company", markets: "Market research", approvals: "Appro
   library: "Post library", analytics: "Analytics", connections: "Connections", business: "Revenue planner"};
 const states = {queued: "Queued", generating: "Generating", company_rendering: "Rendering", review: "Needs approval",
   approved: "Approved", scheduled: "Scheduled", publishing: "Publishing", published: "Published", failed: "Failed",
-  uncertain: "Check platform", cancelled: "Cancelled", awaiting_agent: "Awaiting agent", ready: "Agent accepted",
+  render_failed: "Render failed", upload_failed: "Upload failed", partially_published: "Partially published",
+  retrying: "Retrying draft", uncertain: "Check platform", cancelled: "Cancelled", awaiting_agent: "Awaiting agent", ready: "Agent accepted",
   rejected: "Declined",
   running: "In progress", waiting_approval: "Needs approval", waiting_connection: "Connect channels", skipped: "Skipped",
   waiting_delivery: "Delivery queued", complete: "Complete", blocked: "Blocked"};
@@ -78,9 +79,11 @@ function displayState(draft) {
   if (draft.deliveries.some(delivery => delivery.state === "uncertain")) return "uncertain";
   if (draft.deliveries.some(delivery => delivery.state === "publishing")) return "publishing";
   if (draft.deliveries.some(delivery => delivery.state === "scheduled")) return "scheduled";
-  if (draft.deliveries.some(delivery => delivery.state === "failed")) return "failed";
-  if (draft.deliveries.some(delivery => delivery.state === "published")) return "published";
-  return draft.state;
+  const published = draft.deliveries.some(delivery => delivery.state === "published");
+  if (draft.deliveries.some(delivery => delivery.state === "failed")) return published ? "partially_published" : "upload_failed";
+  if (published) return "published";
+  if (draft.deliveries.length && draft.deliveries.every(delivery => delivery.state === "cancelled")) return "cancelled";
+  return draft.state === "failed" ? "render_failed" : draft.state;
 }
 
 function draftList(items, empty) {
@@ -105,7 +108,9 @@ function showDraft(draft) {
   let message = "Your media appears here";
   if (draft?.state === "queued") message = "Waiting for the worker";
   if (["generating", "company_rendering"].includes(draft?.state)) message = "Generating media…";
-  if (draft?.state === "failed") message = "Render unavailable";
+  if (state === "render_failed") message = "Render unavailable";
+  if (state === "skipped") message = "Edition skipped";
+  if (state === "retrying") message = "Preparing another draft…";
   let stage = '<div class="empty-frame"><div><span aria-hidden="true">◇</span>' + escape(message) + '</div></div>';
   if (draft?.asset) {
     stage = draft.format === "post"
@@ -176,7 +181,7 @@ function draftBody(draft) {
     '<small>' + escape(draft.brand) + (draft.model ? " · " + escape(draft.model) : "") + '</small>' +
     (copy?.upload_sound ? '<p class="outline"><strong>Add sound in the YouTube app</strong><br>' +
       escape(copy.upload_sound) + '</p>' : "") +
-    (draft.error ? '<p class="danger">' + escape(draft.error) + '</p>' +
+    (draft.error ? (draft.state === "skipped" ? '<p class="muted">' : '<p class="danger">') + escape(draft.error) + '</p>' +
       (draft.campaign ? "" : '<button class="secondary" type="button" data-retry>Retry generation</button>') : "") +
     (draft.state === "review" && draft.campaign?.review_reason ? '<p class="outline">' + escape(draft.campaign.review_reason) + '</p>' : "") +
     (copy && draft.asset ? '<details class="outline"><summary>Caption and sources</summary><p class="caption">' +

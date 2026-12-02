@@ -276,7 +276,18 @@ class CompanyTests(unittest.TestCase):
             job = self.advance(identity, "skipped", ticks=45)
         self.assertEqual(render.call_count, 3)
         self.assertIn("after trying alternate stories", job["error"])
-        self.assertEqual(self.client.get(f"/api/content/{identity}").json()["deliveries"], [])
+        draft = self.client.get(f"/api/content/{identity}").json()
+        self.assertEqual(draft["state"], "skipped")
+        self.assertEqual(draft["error"], job["error"])
+        self.assertEqual(draft["deliveries"], [])
+        library = self.client.get("/api/studio").json()["content"]
+        self.assertEqual(next(item for item in library if item["id"] == identity)["state"], "skipped")
+
+        with store.db() as conn:
+            conn.execute("UPDATE campaign SET state='queued' WHERE id=?", (identity,))
+        retrying = self.client.get(f"/api/content/{identity}").json()
+        self.assertEqual(retrying["state"], "retrying")
+        self.assertIsNone(retrying["error"])
 
     def test_automatic_edition_skips_old_and_future_stories(self):
         self.assertEqual(self.client.post("/api/company/campaigns", json={

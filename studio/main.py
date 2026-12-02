@@ -220,10 +220,16 @@ def serialize(conn, row):
     result.pop("brief")
     result["deliveries"] = [dict(value) for value in conn.execute(
         "SELECT * FROM delivery WHERE content_id=? ORDER BY platform", (row["id"],))]
-    campaign = conn.execute("SELECT id, state, beat, region, review_reason, series FROM campaign WHERE content_id=?",
+    campaign = conn.execute("SELECT id, state, beat, region, review_reason, series, error FROM campaign WHERE content_id=?",
                             (row["id"],)).fetchone()
     if campaign:
         result["campaign"] = dict(campaign)
+        # A failed render is retained so a replacement can reuse the draft. Show the campaign's outcome.
+        if row["state"] == "failed" and not result["deliveries"]:
+            if campaign["state"] == "skipped":
+                result.update(state="skipped", error=campaign["error"] or row["error"])
+            elif campaign["state"] in {"queued", "awaiting_agent", "ready", "running"}:
+                result.update(state="retrying", error=None)
     if row["state"] in {"review", "approved", "rejected"}:
         base = f"/media/{row['id']}"
         result["preview"] = f"{base}/cover.jpg" if row["format"] == "vertical" else f"{base}/post.jpg"
