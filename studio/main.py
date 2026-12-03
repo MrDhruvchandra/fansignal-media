@@ -293,7 +293,7 @@ def company_controls(payload: company.Controls):
 @app.post("/api/company/campaigns/{campaign_id}/retry", status_code=202)
 def retry_company_campaign(campaign_id: str):
     if not company.retry(campaign_id):
-        raise HTTPException(409, "Only blocked campaigns with a known delivery result can be retried.")
+        raise HTTPException(409, "Retries require a blocked campaign with a known delivery outcome or an unpublished edition skipped during photo selection.")
     return {"id": campaign_id}
 
 

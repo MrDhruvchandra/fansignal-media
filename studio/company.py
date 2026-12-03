@@ -24,6 +24,7 @@ from .store import db, paused, reserve_cloud_call, timestamp
 LOG = logging.getLogger(__name__)
 STAGES = tuple(paperclip.STAGES)
 RESEARCH_INTERVAL = timedelta(hours=2)
+PHOTO_SUBJECT_COOLDOWN = RESEARCH_INTERVAL * 3
 MAX_PHOTO_REPLACEMENTS = 2
 APPROVAL_EVENT = "Approval received from the dashboard."
 REGION = Literal["auto", "US", "GB", "AU", "FR", "CA"]
@@ -257,22 +258,50 @@ def photo_subject(source):
     return source.get("image_subject") or source.get("subject")
 
 
+def fact_text(text):
+    return " ".join(text.casefold().split()).rstrip(".!?")
+
+
+def scheduled_story_candidates(conn, job, candidates, photo_failures):
+    used_urls = {row[0] for row in conn.execute("""SELECT value FROM content, json_each(content.sources)
+        WHERE content.state IN ('review','approved','company_rendering') AND value IS NOT NULL""")}
+    covered_facts = {fact_text(row[0]) for row in conn.execute("""SELECT scene.value
+        FROM content, json_each(content.draft, '$.scenes') AS scene
+        WHERE content.state IN ('review','approved','company_rendering') AND scene.type='text'
+        UNION
+        SELECT line.value FROM campaign JOIN content ON content.id=campaign.content_id,
+            json_each(campaign.payload, '$.source') AS line
+        WHERE content.state IN ('review','approved','company_rendering')
+        AND line.key IN ('en','fr') AND line.type='text'""")}
+    candidates = [item for item in candidates if (
+        all(fact_text(item[language]) not in covered_facts for language in ('en', 'fr'))
+        if item["kind"] == "History" else item["url"] not in used_urls
+    )]
+    if job["format"] != "vertical":
+        return candidates, set()
+    failed_subjects = {item["subject"] for item in photo_failures}
+    failed_subjects.update(row[0] for row in conn.execute("""SELECT DISTINCT json_extract(failure.value,'$.subject')
+        FROM campaign, json_each(campaign.payload,'$.photo_failures') AS failure
+        WHERE campaign.id<>? AND campaign.daily_key IS NOT NULL
+        AND json_type(failure.value,'$.subject')='text'
+        AND julianday(coalesce(json_extract(failure.value,'$.at'), campaign.updated_at))>julianday(?)""",
+        (job["id"], after(-PHOTO_SUBJECT_COOLDOWN.total_seconds()))))
+    failed_keys = {item["id"] for item in photo_failures}
+    failed_urls = {item["url"] for item in photo_failures}
+    candidates = [item for item in candidates
+                  if item["id"] not in failed_keys and item["url"] not in failed_urls
+                  and photo_subject(item) not in failed_subjects
+                  and (photo_subject(item) in SUBJECTS or photos_for(photo_subject(item)))]
+    return candidates, failed_subjects
+
+
 def strategy(job, data):
     candidates = data.pop("candidates", [])
     photo_failures = data.get("photo_failures", [])
-    failed_keys = {item["id"] for item in photo_failures}
-    failed_urls = {item["url"] for item in photo_failures}
-    failed_subjects = {item["subject"] for item in photo_failures}
-    if job["daily_key"] is not None and job["format"] == "vertical":
-        candidates = [item for item in candidates
-                      if item["id"] not in failed_keys and item["url"] not in failed_urls
-                      and photo_subject(item) not in failed_subjects
-                      and (photo_subject(item) in SUBJECTS or photos_for(photo_subject(item)))]
+    failed_subjects = set()
     with db() as conn:
         if job["daily_key"] is not None:
-            used_urls = {row[0] for row in conn.execute("""SELECT value FROM content, json_each(content.sources)
-                WHERE content.state IN ('review','approved','company_rendering') AND value IS NOT NULL""")}
-            candidates = [item for item in candidates if item["url"] not in used_urls]
+            candidates, failed_subjects = scheduled_story_candidates(conn, job, candidates, photo_failures)
         used = {row[0] for row in conn.execute(
             "SELECT source_key FROM campaign WHERE id<>? AND source_key IS NOT NULL AND state<>'cancelled'", (job["id"],))}
         top_owned = conn.execute("""SELECT campaign.beat FROM campaign
@@ -306,8 +335,10 @@ def strategy(job, data):
 
     if job["series"]:
         episode_id = next((key for key, episode in pop_history.EPISODES.items()
-                           if key not in used and key not in failed_keys and episode.subject not in failed_subjects
-                           and episode.sources[0] not in failed_urls and job["beat"] in {"auto", episode.beat}
+                           if key not in used and episode.subject not in failed_subjects
+                           and all(key != failure["id"] and episode.sources[0] != failure["url"]
+                                   for failure in photo_failures)
+                           and job["beat"] in {"auto", episode.beat}
                            and photos_for(episode.subject)), None)
         if episode_id:
             episode = pop_history.EPISODES[episode_id]
@@ -745,11 +776,16 @@ def transition(conn, job, stage):
 
 def queue_photo_replacement(conn, job, data):
     failures = data.get("photo_failures", [])
-    if job["daily_key"] is None or len(failures) >= MAX_PHOTO_REPLACEMENTS:
+    if job["daily_key"] is None:
         return False
     source = data.get("source") or {}
-    failures = [*failures, {"id": job["source_key"], "url": source.get("url"),
-                            "subject": photo_subject(source)}]
+    entry = {"id": job["source_key"], "url": source.get("url"),
+             "subject": photo_subject(source), "at": timestamp()}
+    if len(failures) >= MAX_PHOTO_REPLACEMENTS:
+        data["photo_failures"] = [*failures, entry]
+        conn.execute("UPDATE campaign SET payload=? WHERE id=?", (json.dumps(data), job["id"]))
+        return False
+    failures = [*failures, entry]
     beat = data.get("programming_beat") or current_controls(conn)["beat"]
     restart = {"programming_beat": beat, "photo_failures": failures}
     conn.execute("UPDATE campaign SET beat=?,source_key=NULL,payload=? WHERE id=?",
@@ -936,7 +972,11 @@ def work(stop):
 def retry(campaign_id):
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        job = conn.execute("SELECT * FROM campaign WHERE id=? AND state='blocked'", (campaign_id,)).fetchone()
+        job = conn.execute("""SELECT * FROM campaign WHERE id=? AND (state='blocked' OR (
+            state='skipped' AND daily_key IS NOT NULL AND json_array_length(payload,'$.photo_failures')>0
+            AND EXISTS (SELECT 1 FROM content WHERE id=campaign.content_id AND state='failed')
+            AND NOT EXISTS (SELECT 1 FROM delivery WHERE content_id=campaign.content_id)
+        ))""", (campaign_id,)).fetchone()
         if not job:
             return False
         if job["stage"] == "publishing" and job["content_id"]:
@@ -946,7 +986,7 @@ def retry(campaign_id):
                 return False
             conn.execute("DELETE FROM delivery WHERE content_id=? AND state='failed'", (job["content_id"],))
         conn.execute("UPDATE campaign SET dispatch_generation=dispatch_generation+1 WHERE id=?", (campaign_id,))
-        transition(conn, job, job["stage"])
+        transition(conn, job, "research" if job["state"] == "skipped" else job["stage"])
         return True
 
 

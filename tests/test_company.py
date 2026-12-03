@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -223,6 +224,42 @@ class CompanyTests(unittest.TestCase):
         self.assertEqual(draft["deliveries"], [])
         self.assertTrue(draft["sources"])
 
+    def test_archive_reuses_a_reference_page_for_a_different_fact(self):
+        shared_url = "https://example.org/artist-history"
+        fact = {"id": "first", "subject": "BLACKPINK", "kind": "History", "url": shared_url,
+                "en": "Their debut was in 2016.", "fr": "Le groupe a débuté en 2016."}
+        different = {**fact, "id": "second", "en": "They received honorary MBEs in 2023.",
+                     "fr": "Le groupe a reçu des titres de MBE honoraires en 2023."}
+        news = {**different, "id": "video", "kind": "Official update"}
+        draft = {"scenes": [fact["en"]]}
+        now = store.timestamp()
+        with store.db() as conn:
+            conn.execute("""INSERT INTO content (id,brand,topic,format,provider,brief,sources,state,created_at,updated_at,draft)
+                VALUES ('previous','Studio','Previous','vertical','company','Previous',?,'approved',?,?,?)""",
+                (json.dumps([shared_url]), now, now, json.dumps(draft)))
+            found, _ = company.scheduled_story_candidates(conn, {"id": "new", "format": "vertical"},
+                                                            [fact, different, news], [])
+        self.assertEqual(found, [different])
+
+    def test_recent_photo_failure_is_shared_and_expires(self):
+        candidates = [{"id": subject, "subject": subject, "kind": "Official update", "url": f"https://example.org/{index}"}
+                      for index, subject in enumerate(("Robert Downey Jr", "BLACKPINK"))]
+        with store.db() as conn:
+            previous = company.insert_campaign(conn, company.Campaign(), "2026-11-27T09:30:00+00:00")
+            next_job = {"id": "new", "format": "vertical"}
+            entry = {"subject": "Robert Downey Jr"}
+            conn.execute("UPDATE campaign SET state='skipped',payload=? WHERE id=?",
+                         (json.dumps({"photo_failures": [entry]}), previous))
+            selected, blocked = company.scheduled_story_candidates(conn, next_job, candidates, [])
+            self.assertEqual(selected, candidates[1:])
+            self.assertEqual(blocked, {"Robert Downey Jr"})
+            entry["at"] = company.after(-company.PHOTO_SUBJECT_COOLDOWN.total_seconds() - 60)
+            conn.execute("UPDATE campaign SET payload=? WHERE id=?",
+                         (json.dumps({"photo_failures": [entry]}), previous))
+            selected, blocked = company.scheduled_story_candidates(conn, next_job, candidates, [])
+            self.assertEqual(selected, candidates)
+            self.assertEqual(blocked, set())
+
     def test_scheduled_short_replaces_story_when_fresh_photos_are_unavailable(self):
         with store.db() as conn:
             identity = company.insert_campaign(conn, company.Campaign(region="FR", beat="celebrity"),
@@ -283,8 +320,11 @@ class CompanyTests(unittest.TestCase):
         library = self.client.get("/api/studio").json()["content"]
         self.assertEqual(next(item for item in library if item["id"] == identity)["state"], "skipped")
 
+        self.assertTrue(company.retry(identity))
         with store.db() as conn:
-            conn.execute("UPDATE campaign SET state='queued' WHERE id=?", (identity,))
+            row = conn.execute("SELECT stage,payload FROM campaign WHERE id=?", (identity,)).fetchone()
+        self.assertEqual(row["stage"], "research")
+        self.assertEqual(len(json.loads(row["payload"])["photo_failures"]), 3)
         retrying = self.client.get(f"/api/content/{identity}").json()
         self.assertEqual(retrying["state"], "retrying")
         self.assertIsNone(retrying["error"])
