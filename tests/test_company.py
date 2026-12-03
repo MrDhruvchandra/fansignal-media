@@ -329,6 +329,56 @@ class CompanyTests(unittest.TestCase):
         self.assertEqual(retrying["state"], "retrying")
         self.assertIsNone(retrying["error"])
 
+    def test_long_form_fallback_reuses_the_scheduled_slot_after_a_photo_failure(self):
+        company.set_controls(company.Controls(daily=False, long_form_fallback=True))
+        with store.db() as conn:
+            identity = company.insert_campaign(conn, company.Campaign(region="FR", beat="celebrity"),
+                                               "2026-11-27T11:30:00+00:00")
+        story = next(item for item in evidence_library() if item["id"] == "mj-bad-five-number-ones")
+        formats = []
+
+        def render(record, _draft):
+            formats.append(record["format"])
+            if record["format"] == "vertical":
+                raise company.FreshPhotoUnavailable("No usable image.")
+            self.assertEqual(record["voice_language"], "fr")
+            self.assertGreater(sum(len(scene.split()) for scene in record["narration_scenes"]), 500)
+            folder = company.MEDIA / record["id"]
+            folder.mkdir(exist_ok=True)
+            (folder / "long.mp4").write_bytes(bytes(2048))
+            return True
+
+        with patch.object(company, "gather", return_value=([story], [], [])), \
+                patch.object(company, "render", side_effect=render), \
+                patch.object(company, "media_credits", return_value=["Photo: New licensed photo"]):
+            job = self.advance(identity, "waiting_connection", ticks=45)
+        self.assertEqual(formats, ["vertical", "long-form"])
+        self.assertEqual(job["content_id"], identity)
+        self.assertEqual(job["format"], "long-form")
+        self.assertEqual(job["daily_key"], "2026-11-27T11:30:00+00:00")
+
+        with store.db() as conn:
+            job = dict(conn.execute("SELECT * FROM campaign WHERE id=?", (identity,)).fetchone())
+        with patch.object(company, "enabled", return_value=True), patch.object(company, "connection_ready", return_value=True):
+            self.assertEqual(company.publishing(job, json.loads(job["payload"])), "Delivery queued for Youtube.")
+        draft = self.client.get(f"/api/content/{identity}").json()
+        self.assertEqual(draft["asset"], f"/media/{identity}/long.mp4")
+        self.assertEqual(draft["state"], "approved")
+        self.assertEqual([row["platform"] for row in draft["deliveries"]], ["youtube"])
+
+    def test_verified_long_form_is_not_repeated_after_the_catalog_is_used(self):
+        company.set_controls(company.Controls(daily=False, long_form_fallback=True))
+        with store.db() as conn:
+            for index, key in enumerate(company.long_form.EPISODES):
+                previous = company.insert_campaign(conn, company.Campaign(), f"2026-11-27T0{index}:00:00+00:00")
+                conn.execute("UPDATE campaign SET format='long-form',state='complete',source_key=? WHERE id=?",
+                             (key, previous))
+            identity = company.insert_campaign(conn, company.Campaign(), "2026-11-27T11:30:00+00:00")
+        with patch.object(company, "gather", return_value=([], [], [])):
+            job = self.advance(identity, "skipped")
+        self.assertIn("No eligible Short or unused verified long-form", job["error"])
+        self.assertIsNone(job["content_id"])
+
     def test_automatic_edition_skips_old_and_future_stories(self):
         self.assertEqual(self.client.post("/api/company/campaigns", json={
             "series": "pop-history", "format": "post",

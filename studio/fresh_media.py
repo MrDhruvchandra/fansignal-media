@@ -170,7 +170,7 @@ def visual_history(folder):
 
 
 @contextmanager
-def select_photos(folder, title, subject, count, require_fresh=False):
+def select_photos(folder, title, subject, count, require_fresh=False, minimum=1):
     subject = subject or next((name for name in SUBJECTS if re.search(
         r"\b" + re.escape(name) + r"\b", title, re.I)), None)
     curated = photos_for(subject or title)
@@ -180,8 +180,10 @@ def select_photos(folder, title, subject, count, require_fresh=False):
         else:
             prior_credits, prior_digests = visual_history(folder)
             selections = attempt_selection(folder, subject, curated, prior_credits, prior_digests, count)
-            if not selections:
-                raise FreshPhotoUnavailable("No unused, credited photo was available for this story.")
+            if len(selections) < minimum:
+                message = ("No unused, credited photo was available for this story." if minimum == 1 else
+                           f"Long-form production requires {minimum} unused credited photos for this story.")
+                raise FreshPhotoUnavailable(message)
             RESERVED[folder] = [digest for _, digest in selections]
     try:
         yield [photo for photo, _ in selections]

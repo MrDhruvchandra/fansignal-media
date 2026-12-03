@@ -93,6 +93,7 @@ select { appearance: none; padding-right: 32px; background-image: linear-gradien
 .empty-frame { display: grid; place-items: center; width: 151px; height: 267px; border-radius: 12px; color: #b0bdd0; border: 1px dashed #53637b; background: #101723; text-align: center; padding: 12px; font-size: .85rem; }
 .empty-frame span { display: block; font-size: 1.5rem; color: var(--accent); }
 .preview-stage video, .preview-stage img { height: auto; width: 100%; max-width: 230px; max-height: 360px; object-fit: contain; border-radius: 7px; }
+.preview-stage video.landscape { max-width: 100%; }
 .preview-body { display: grid; gap: 12px; margin-top: 15px; overflow-wrap: anywhere; }
 .preview-body p, .preview-body li { font-size: .9rem; }
 .caption { white-space: pre-wrap; }

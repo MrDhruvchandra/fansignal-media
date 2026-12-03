@@ -5,6 +5,8 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, Field, HttpUrl
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 SceneText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=210)]
 Platform = Literal["youtube", "instagram"]
+VIDEO_ASSETS = {"vertical": "short.mp4", "long-form": "long.mp4"}
+PUBLISH_FORMATS = {"youtube": VIDEO_ASSETS.keys(), "instagram": {"vertical", "post"}}
 
 
 class Request(BaseModel):

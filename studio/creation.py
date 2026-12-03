@@ -15,7 +15,7 @@ from . import audio as studio_audio, fresh_media
 from .config import MEDIA, cloud_limit, enabled, setting
 from .pop_history import SERIES, NAME, FRENCH_NAME
 from .editorial_media import music_for, write_credits
-from .models import Draft
+from .models import Draft, VIDEO_ASSETS
 from .store import reserve_cloud_call
 
 
@@ -174,6 +174,33 @@ def video_frame(path, brand, caption, photo, index, language, series, opening=Fa
     canvas.save(path, quality=94)
 
 
+def landscape_background(photo, index):
+    size = (1280, 720)
+    with Image.open(photo.path) as source:
+        image = ImageOps.exif_transpose(source).convert("RGB")
+    center = (0.47 + 0.06 * (index % 2), 0.33)
+    canvas = ImageOps.fit(image, size, centering=center)
+    if image.width < image.height:
+        canvas = canvas.filter(ImageFilter.GaussianBlur(35))
+        featured = ImageOps.contain(image, (1100, 720))
+        canvas.paste(featured, ((1280 - featured.width) // 2, (720 - featured.height) // 2))
+    shade = Image.new("L", (1, 720))
+    shade.putdata([min(225, max(0, int((y - 475) * 1.1))) for y in range(720)])
+    canvas.paste("#100d17", (0, 0, *size), shade.resize(size))
+    return canvas
+
+
+def landscape_frame(path, background, caption, language):
+    canvas = background.copy()
+    draw = ImageDraw.Draw(canvas)
+    label = "Photo d’archive" if language == "fr" else "Archive photo"
+    draw.text((38, 38), label, font=font(22, bold=True), fill="#fff3da", stroke_width=2, stroke_fill="#141119")
+    fitting, face = fitted(draw, caption, 1100, 2, 48)
+    draw.multiline_text((640, 605), fitting, anchor="mm", align="center", spacing=6, font=face,
+                        fill="#fff9f0", stroke_width=3, stroke_fill="#141119")
+    canvas.save(path, quality=90)
+
+
 def caption_frames(scene, duration):
     words = re.findall(r'“[^”]+”[,.!?;:]?|«[^»]+»[,.!?;:]?|\S+', scene)
     if not words:
@@ -308,21 +335,32 @@ def render(record, draft):
 
     binary = ffmpeg()
     if not binary:
-        raise StudioError("FFmpeg is required to render Shorts and Reels.")
-    with fresh_media.select_photos(folder, draft.title, record.get("subject"), min(4, len(draft.scenes)),
-                                  require_fresh=record.get("require_fresh", False)) as photos:
+        raise StudioError("FFmpeg is required to render videos.")
+    long_form = record["format"] == "long-form"
+    count = 6 if long_form else min(4, len(draft.scenes))
+    with fresh_media.select_photos(folder, draft.title, record.get("subject"), count,
+                                  require_fresh=long_form or record.get("require_fresh", False),
+                                  minimum=4 if long_form else 1) as photos:
         return render_video(record, draft, folder, photos, binary, language, style)
 
 
 def render_video(record, draft, folder, photos, binary, language, style):
+    long_form = record.get("format") == "long-form"
+    scenes = record["narration_scenes"] if long_form else draft.scenes
     original_score = False
     narration_credit = None
     if draft.upload_sound:
         music = music_credit = audio = lengths = None
     else:
-        audio, lengths, narration_credit = studio_audio.ensemble(folder, draft.scenes, language)
-        if not audio:
-            audio, lengths = soundtrack(folder, draft.scenes, language)
+        if long_form:
+            audio, lengths, narration_credit = studio_audio.ensemble(folder, scenes, language, timeout=600)
+            if not audio or sum(lengths) <= 180:
+                (folder / "narration.wav").unlink(missing_ok=True)
+                raise StudioError("Long-form production requires complete ensemble narration longer than three minutes.")
+        else:
+            audio, lengths, narration_credit = studio_audio.ensemble(folder, scenes, language)
+            if not audio:
+                audio, lengths = soundtrack(folder, scenes, language)
         if not audio and studio_audio.language_code(language) == "fr":
             raise StudioError("French voice-over could not be generated. Retry when a French narrator is available.")
         original_score = studio_audio.SCORE.is_file()
@@ -333,7 +371,8 @@ def render_video(record, draft, folder, photos, binary, language, style):
     frame_names, playlist = [], []
     credits = {narration_credit: None} if narration_credit else {}
     total_duration = 0.0
-    for index, scene in enumerate(draft.scenes):
+    backgrounds = [landscape_background(photo, index) for index, photo in enumerate(photos)] if long_form else []
+    for index, scene in enumerate(scenes):
         duration = lengths[index] if lengths else max(3, min(17, len(scene.split()) / 2.3 + 1))
         total_duration += duration
         photo = photos[index % len(photos)] if photos else None
@@ -342,8 +381,11 @@ def render_video(record, draft, folder, photos, binary, language, style):
         for caption, hold in caption_frames(scene, duration):
             shot = len(frame_names)
             filename = f"frame-{shot}.jpg"
-            video_frame(folder / filename, record["brand"], caption, photo, index, language,
-                        record.get("series"), opening=index == 0)
+            if long_form:
+                landscape_frame(folder / filename, backgrounds[index % len(backgrounds)], caption, language)
+            else:
+                video_frame(folder / filename, record["brand"], caption, photo, index, language,
+                            record.get("series"), opening=index == 0)
             frame_names.append(filename)
             playlist.extend((f"file {filename}", f"duration {hold:.4f}"))
     playlist.append(f"file {frame_names[-1]}")
@@ -369,19 +411,20 @@ def render_video(record, draft, folder, photos, binary, language, style):
         if not track and not draft.upload_sound:
             track = ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
         audio_encoding = ["-an"] if draft.upload_sound else ["-c:a", "aac", "-b:a", "128k"]
-        effect = "fps=30,scale=1116:1984,crop=1080:1920:18+12*sin(t*0.6):32+18*cos(t*0.6)"
+        effect = ("fps=24,scale=1312:738,crop=1280:720:16+10*sin(t*0.55):9+6*cos(t*0.55)"
+                  if long_form else "fps=30,scale=1116:1984,crop=1080:1920:18+12*sin(t*0.6):32+18*cos(t*0.6)")
         result = subprocess.run(
             [binary, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
              "-f", "concat", "-i", "frames.txt", *track, *mix, "-t", f"{total_duration:.3f}",
              "-vf", effect, "-c:v", "libx264", "-preset", "fast",
              "-pix_fmt", "yuv420p", *audio_encoding,
              "-movflags", "+faststart", "rendering.mp4"],
-            cwd=folder, capture_output=True, timeout=420, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            cwd=folder, capture_output=True, timeout=900 if long_form else 420, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if result.returncode:
             raise StudioError("FFmpeg could not render H.264 video. Check that your build includes libx264.")
         write_credits(folder, list(credits))
-        (folder / "rendering.mp4").replace(folder / "short.mp4")
+        (folder / "rendering.mp4").replace(folder / VIDEO_ASSETS[record.get("format", "vertical")])
         (folder / frame_names[0]).replace(folder / "cover.jpg")
         return bool(audio)
     except (OSError, subprocess.TimeoutExpired) as error:
