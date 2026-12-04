@@ -125,7 +125,7 @@ def final_response(call, platform):
 def youtube(client, record, draft, caption):
     if draft.upload_sound:
         raise StudioError("Add the sound and upload this Short in the YouTube app.")
-    path = MEDIA / record["id"] / VIDEO_ASSETS[record.get("format", "vertical")]
+    path = MEDIA / record["id"] / VIDEO_ASSETS[record["format"]]
     try:
         headers = google_headers(client)
     except httpx.HTTPStatusError as error:

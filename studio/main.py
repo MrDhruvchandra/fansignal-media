@@ -130,8 +130,8 @@ def run_delivery(record, platform):
         state, error = "uncertain", str(exception)
     except StudioError as exception:
         state, error = "failed", str(exception)
-    except Exception:
-        LOG.error("Unexpected publishing error for %s", platform)
+    except Exception as exception:
+        LOG.error("Unexpected publishing error for %s (%s)", platform, type(exception).__name__)
         state, error = "uncertain", "Check the platform for an upload before trying again."
     with db() as conn:
         now = timestamp()
