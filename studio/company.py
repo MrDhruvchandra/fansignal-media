@@ -10,12 +10,12 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 
-from . import paperclip, pop_history, product, retention
+from . import long_form, paperclip, pop_history, product, retention
 from .config import MEDIA, cloud_limit, enabled, setting
 from .fresh_media import FreshPhotoUnavailable, SUBJECTS
 from .creation import StudioError, cloud_ready, render
 from .editorial_media import media_credits, photos_for
-from .models import Approval, Draft
+from .models import Approval, Draft, PUBLISH_FORMATS, VIDEO_ASSETS
 from .publishing import YOUTUBE_LIMIT_MESSAGE, connection_ready, metrics, pace_youtube_queue, youtube_resume_at
 from .research import BEATS, MARKETS, NEWS_DAYS, evidence_library, fresh_story, gather
 from .store import db, paused, reserve_cloud_call, timestamp
@@ -24,6 +24,7 @@ from .store import db, paused, reserve_cloud_call, timestamp
 LOG = logging.getLogger(__name__)
 STAGES = tuple(paperclip.STAGES)
 RESEARCH_INTERVAL = timedelta(hours=2)
+PHOTO_SUBJECT_COOLDOWN = RESEARCH_INTERVAL * 3
 MAX_PHOTO_REPLACEMENTS = 2
 APPROVAL_EVENT = "Approval received from the dashboard."
 REGION = Literal["auto", "US", "GB", "AU", "FR", "CA"]
@@ -52,6 +53,7 @@ class Controls(BaseModel):
     mode: Literal["autopilot", "review"] = "autopilot"
     beat: BEAT = "auto"
     format: Literal["vertical", "post"] = "vertical"
+    long_form_fallback: bool | None = None
 
 
 class Wake(BaseModel):
@@ -101,10 +103,11 @@ def event(conn, campaign_id, stage, detail, run_id=None):
 
 def current_controls(conn):
     data = {row["key"]: row["value"] for row in conn.execute(
-        "SELECT key,value FROM settings WHERE key IN ('company_daily','company_beat','company_format')")}
+        "SELECT key,value FROM settings WHERE key IN ('company_daily','company_beat','company_format','company_long_form_fallback')")}
     return {"daily": data.get("company_daily", setting("COMPANY_DAILY", "1")) == "1",
             "mode": "autopilot",
-            "beat": data.get("company_beat", "auto"), "format": data.get("company_format", "vertical")}
+            "beat": data.get("company_beat", "auto"), "format": data.get("company_format", "vertical"),
+            "long_form_fallback": data.get("company_long_form_fallback") == "1"}
 
 
 def set_controls(payload):
@@ -113,6 +116,9 @@ def set_controls(payload):
             ("company_daily", "1" if payload.daily else "0"),
             ("company_beat", payload.beat), ("company_format", payload.format),
         ])
+        if payload.long_form_fallback is not None:
+            conn.execute("INSERT OR REPLACE INTO settings VALUES ('company_long_form_fallback',?)",
+                         ("1" if payload.long_form_fallback else "0",))
         return current_controls(conn)
 
 
@@ -189,9 +195,13 @@ def ai_json(messages, schema):
 def match_subject(job):
     prompt = job["prompt"].casefold()
     aliases = {
-        "michael-jackson": {"Michael Jackson": ("michael jackson", "king of pop", "moonwalk", "thriller")},
+        "michael-jackson": {"Michael Jackson": ("michael jackson", "mj", "king of pop", "moonwalk", "thriller")},
         "k-pop": {"BLACKPINK": ("blackpink", "black pink"), "BTS": ("bts", "bangtan")},
-        "celebrity": {"Taylor Swift": ("taylor swift", "swiftie", "midnights")},
+        "celebrity": {
+            "Taylor Swift": ("taylor swift", "swiftie", "midnights"),
+            "Robert Downey Jr": ("robert downey jr", "rdj"),
+            "Shakira": ("shakira", "sakira"),
+        },
     }
     for beat, names in aliases.items():
         for subject, words in names.items():
@@ -235,10 +245,10 @@ def hold_outdated_editions(conn, now):
     for row in rows:
         payload = json.loads(row["payload"])
         source = payload.get("source") or {}
-        archival_fallback = source.get("kind") == "History" and payload.get("product", {}).get("kind") == "history"
+        archival_fallback = source.get("kind") == "History" and payload.get("product", {}).get("kind") in {"history", "long-form"}
         if not archival_fallback and not fresh_story(source, today):
             reason = f"The story lacks a verified official date within the last {NEWS_DAYS} days."
-        elif row["format"] == "vertical" and not (MEDIA / row["content_id"] / "visuals.json").is_file():
+        elif row["format"] in VIDEO_ASSETS and not (MEDIA / row["content_id"] / "visuals.json").is_file():
             reason = "This video needs a new credited photo."
         else:
             continue
@@ -253,22 +263,55 @@ def photo_subject(source):
     return source.get("image_subject") or source.get("subject")
 
 
+def fact_text(text):
+    return " ".join(text.casefold().split()).rstrip(".!?")
+
+
+def recent_photo_failures(conn, job, photo_failures):
+    subjects = {item["subject"] for item in photo_failures}
+    subjects.update(row[0] for row in conn.execute("""SELECT DISTINCT json_extract(failure.value,'$.subject')
+        FROM campaign, json_each(campaign.payload,'$.photo_failures') AS failure
+        WHERE campaign.id<>? AND campaign.daily_key IS NOT NULL
+        AND json_type(failure.value,'$.subject')='text'
+        AND julianday(coalesce(json_extract(failure.value,'$.at'), campaign.updated_at))>julianday(?)""",
+        (job["id"], after(-PHOTO_SUBJECT_COOLDOWN.total_seconds()))))
+    return subjects
+
+
+def scheduled_story_candidates(conn, job, candidates, photo_failures):
+    used_urls = {row[0] for row in conn.execute("""SELECT value FROM content, json_each(content.sources)
+        WHERE content.state IN ('review','approved','company_rendering') AND value IS NOT NULL""")}
+    covered_facts = {fact_text(row[0]) for row in conn.execute("""SELECT scene.value
+        FROM content, json_each(content.draft, '$.scenes') AS scene
+        WHERE content.state IN ('review','approved','company_rendering') AND scene.type='text'
+        UNION
+        SELECT line.value FROM campaign JOIN content ON content.id=campaign.content_id,
+            json_each(campaign.payload, '$.source') AS line
+        WHERE content.state IN ('review','approved','company_rendering')
+        AND line.key IN ('en','fr') AND line.type='text'""")}
+    candidates = [item for item in candidates if (
+        all(fact_text(item[language]) not in covered_facts for language in ('en', 'fr'))
+        if item["kind"] == "History" else item["url"] not in used_urls
+    )]
+    if job["format"] != "vertical":
+        return candidates, set()
+    failed_subjects = recent_photo_failures(conn, job, photo_failures)
+    failed_keys = {item["id"] for item in photo_failures}
+    failed_urls = {item["url"] for item in photo_failures}
+    candidates = [item for item in candidates
+                  if item["id"] not in failed_keys and item["url"] not in failed_urls
+                  and photo_subject(item) not in failed_subjects
+                  and (photo_subject(item) in SUBJECTS or photos_for(photo_subject(item)))]
+    return candidates, failed_subjects
+
+
 def strategy(job, data):
     candidates = data.pop("candidates", [])
     photo_failures = data.get("photo_failures", [])
-    failed_keys = {item["id"] for item in photo_failures}
-    failed_urls = {item["url"] for item in photo_failures}
-    failed_subjects = {item["subject"] for item in photo_failures}
-    if job["daily_key"] is not None and job["format"] == "vertical":
-        candidates = [item for item in candidates
-                      if item["id"] not in failed_keys and item["url"] not in failed_urls
-                      and photo_subject(item) not in failed_subjects
-                      and (photo_subject(item) in SUBJECTS or photos_for(photo_subject(item)))]
+    failed_subjects = set()
     with db() as conn:
         if job["daily_key"] is not None:
-            used_urls = {row[0] for row in conn.execute("""SELECT value FROM content, json_each(content.sources)
-                WHERE content.state IN ('review','approved','company_rendering') AND value IS NOT NULL""")}
-            candidates = [item for item in candidates if item["url"] not in used_urls]
+            candidates, failed_subjects = scheduled_story_candidates(conn, job, candidates, photo_failures)
         used = {row[0] for row in conn.execute(
             "SELECT source_key FROM campaign WHERE id<>? AND source_key IS NOT NULL AND state<>'cancelled'", (job["id"],))}
         top_owned = conn.execute("""SELECT campaign.beat FROM campaign
@@ -302,8 +345,10 @@ def strategy(job, data):
 
     if job["series"]:
         episode_id = next((key for key, episode in pop_history.EPISODES.items()
-                           if key not in used and key not in failed_keys and episode.subject not in failed_subjects
-                           and episode.sources[0] not in failed_urls and job["beat"] in {"auto", episode.beat}
+                           if key not in used and episode.subject not in failed_subjects
+                           and all(key != failure["id"] and episode.sources[0] != failure["url"]
+                                   for failure in photo_failures)
+                           and job["beat"] in {"auto", episode.beat}
                            and photos_for(episode.subject)), None)
         if episode_id:
             episode = pop_history.EPISODES[episode_id]
@@ -382,6 +427,31 @@ COPY = {
 }
 
 
+def long_form_enabled(conn, job):
+    return (job["daily_key"] is not None and job["format"] in VIDEO_ASSETS
+            and current_controls(conn)["long_form_fallback"])
+
+
+def select_long_form(conn, job, data, rank):
+    used = {row[0] for row in conn.execute("""SELECT source_key FROM campaign WHERE format='long-form'
+        AND source_key IS NOT NULL AND (state NOT IN ('cancelled','skipped')
+            OR EXISTS (SELECT 1 FROM delivery WHERE content_id=campaign.content_id))""")}
+    subjects = recent_photo_failures(conn, job, data.get("photo_failures", []))
+    available = [episode for episode in long_form.EPISODES.values()
+                 if episode.key not in used and episode.subject not in subjects]
+    if not available:
+        return None
+
+    episode = max(available, key=lambda item: rank({"subject": item.subject}))
+    data.update({"long_form_id": episode.key, "program": "FanSignal archive",
+                 "product": {"kind": "long-form"},
+                 "source": {"id": episode.key, "kind": "History", "url": episode.sources[0],
+                            "subject": episode.subject}})
+    conn.execute("UPDATE campaign SET format='long-form',beat='celebrity',source_key=?,series=NULL WHERE id=?",
+                 (episode.key, job["id"]))
+    return f"No eligible Short remained. Selected a verified long-form episode about {episode.subject}."
+
+
 def product_manager(job, data):
     candidates = data.pop("fallback_candidates", [])
     source = data.get("source")
@@ -408,6 +478,14 @@ def product_manager(job, data):
             elif history:
                 source, treatment = max(history, key=rank), "history"
             else:
+                if long_form_enabled(conn, job):
+                    selection = select_long_form(conn, job, data, rank)
+                    if selection:
+                        return selection
+                    reason = "No eligible Short or unused verified long-form episode was available."
+                    conn.execute("UPDATE campaign SET state='skipped',error=?,board_sync='done' WHERE id=?",
+                                 (reason, job["id"]))
+                    return reason
                 reason = ("No other verified story with a different photo subject was available."
                           if data.get("photo_failures") else
                           "No unused verified news, historical fact, or Marvel update was available.")
@@ -495,9 +573,47 @@ def source_short(source, language):
                  hashtags=[hashtag, "#FanHistory" if source["kind"] == "History" else "#PopNews"]), credited
 
 
+def write_fact_roundup(job, data):
+    request = re.search(r"\b([2-5])\s+facts?\s+(?:about|on|bout|anout)\b", job["prompt"], re.I)
+    if not request:
+        return None
+    beat, subject = match_subject(job)
+    if not subject:
+        return None
+    count = int(request[1])
+    language = data["language"]
+    references = [row for row in evidence_library() if row["subject"] == subject and row["kind"] == "History"]
+    with db() as conn:
+        used = {row[0] for row in conn.execute("SELECT source_key FROM campaign WHERE content_id IS NOT NULL")}
+    references.sort(key=lambda row: row["id"] in used)
+    scenes = list(dict.fromkeys(row[language] for row in references))[:count]
+    if len(scenes) < count:
+        raise StudioError(f"Only {len(scenes)} verified facts found for {subject}. Add sources for this brief.")
+    selected = [next(row for row in references if row[language] == text) for text in scenes]
+    urls = list(dict.fromkeys([*(row["url"] for row in selected), *json.loads(job["user_sources"])]))
+    title = f"{count} facts about {subject}" if language == "en" else f"{count} faits sur {subject}"
+    caption = "\n".join([*scenes, "", COPY[language]["label"], "Sources", *urls])[:1800]
+    copy = Draft(title=title, caption=caption, scenes=scenes,
+                 hashtags=["#" + re.sub(r"\W", "", subject), "#FanHistory", "#Shorts"])
+    data.update({"source": selected[0], "source_urls": urls, "draft": copy.model_dump(),
+                 "flags": ["Check the requested claims and source material before publishing."],
+                 "model": "Verified fact roundup"})
+    with db() as conn:
+        conn.execute("UPDATE campaign SET beat=?,source_key=? WHERE id=?", (beat, selected[0]["id"], job["id"]))
+    return f"Prepared {count} verified facts about {subject}."
+
+
 def writer(job, data):
     source = data["source"]
     language = data["language"]
+    if job["format"] == "long-form":
+        episode = long_form.EPISODES.get(data.get("long_form_id"))
+        if not episode:
+            raise StudioError("The verified long-form episode is no longer available.")
+        draft, narration = episode.script(language)
+        data.update({"draft": draft.model_dump(), "narration_scenes": narration,
+                     "source_urls": list(episode.sources), "flags": [], "model": "FanSignal archive script"})
+        return "Long-form chapter narration and primary sources prepared."
     if data.get("episode_id"):
         episode = pop_history.EPISODES[data["episode_id"]]
         data.update({"draft": episode.draft(language).model_dump(), "source_urls": list(episode.sources),
@@ -507,6 +623,10 @@ def writer(job, data):
     source_urls = json.loads(job["user_sources"])
     flags = []
     requested_format = job["format"]
+    if prompt and requested_format == "vertical" and job["daily_key"] is None:
+        roundup = write_fact_roundup(job, data)
+        if roundup:
+            return roundup
     if not prompt and source and requested_format == "vertical":
         copy, cited_sources = source_short(source, language)
         data.update({"draft": copy.model_dump(), "source_urls": list(dict.fromkeys([*cited_sources, *source_urls])),
@@ -568,7 +688,7 @@ def production(job, data):
         conn.execute("""INSERT INTO content
            (id, brand, topic, format, provider, brief, sources, state, created_at, updated_at, draft, model)
            VALUES (?,?,?,?,'company',?,?,'company_rendering',?,?,?,?)
-           ON CONFLICT(id) DO UPDATE SET topic=excluded.topic, sources=excluded.sources,
+           ON CONFLICT(id) DO UPDATE SET topic=excluded.topic, format=excluded.format, sources=excluded.sources,
                state=excluded.state, updated_at=excluded.updated_at, draft=excluded.draft,
                model=excluded.model, error=NULL
            WHERE content.provider='company' AND content.state IN ('failed','company_rendering')""",
@@ -581,6 +701,10 @@ def production(job, data):
     source = data.get("source") or {}
     record.update({"subject": photo_subject(source),
                    "require_fresh": job["daily_key"] is not None})
+    if job["format"] == "long-form":
+        record["narration_scenes"] = data["narration_scenes"]
+        render(record, draft)
+        return "Landscape archive video rendered with ensemble narration."
     narration_ready = render(record, draft)
     if job["format"] == "vertical":
         return "Motion video rendered with narration." if narration_ready else "Motion video rendered with on-screen captions."
@@ -594,7 +718,7 @@ def editorial(job, data):
             flags.append("Dashboard requests require your approval.")
         if not data["source"] or not data["source_urls"]:
             flags.append("No confirmed editorial source is attached.")
-        if job["daily_key"] is not None and job["format"] == "vertical" and not any(
+        if job["daily_key"] is not None and job["format"] in VIDEO_ASSETS and not any(
                 credit.startswith(("Photo:", "Photos:")) for credit in media_credits(job["content_id"])):
             flags.append("The scheduled video has no credited photo.")
         previous = conn.execute("""SELECT 1 FROM content WHERE id<>? AND state IN ('review','approved')
@@ -603,7 +727,7 @@ def editorial(job, data):
                                 (job["content_id"], json.dumps(data["draft"]), job["format"])).fetchone()
         if previous:
             flags.append("This script matches an earlier draft. Check it for repetition.")
-        asset = MEDIA / job["content_id"] / ("short.mp4" if job["format"] == "vertical" else "post.jpg")
+        asset = MEDIA / job["content_id"] / VIDEO_ASSETS.get(job["format"], "post.jpg")
         if not asset.is_file() or asset.stat().st_size < 1024:
             raise StudioError("The rendered media did not pass the asset check.")
         if job["daily_key"] is not None and flags:
@@ -631,8 +755,8 @@ def dashboard_approved(conn, campaign_id):
 
 
 def publishing(job, data):
-    channels = [platform for platform in ("youtube", "instagram") if connection_ready(platform)
-                and (platform != "youtube" or job["format"] == "vertical")]
+    channels = [platform for platform, formats in PUBLISH_FORMATS.items()
+                if job["format"] in formats and connection_ready(platform)]
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         record = conn.execute("SELECT state, draft FROM content WHERE id=?", (job["content_id"],)).fetchone()
@@ -707,14 +831,26 @@ def transition(conn, job, stage):
 
 def queue_photo_replacement(conn, job, data):
     failures = data.get("photo_failures", [])
-    if job["daily_key"] is None or len(failures) >= MAX_PHOTO_REPLACEMENTS:
+    if job["daily_key"] is None:
         return False
     source = data.get("source") or {}
-    failures = [*failures, {"id": job["source_key"], "url": source.get("url"),
-                            "subject": photo_subject(source)}]
+    entry = {"id": job["source_key"], "url": source.get("url"),
+             "subject": photo_subject(source), "at": timestamp()}
+    failures = [*failures, entry]
+    if job["format"] == "long-form" or len(failures) > MAX_PHOTO_REPLACEMENTS:
+        data["photo_failures"] = failures
+        if long_form_enabled(conn, job):
+            data.update(source=None, fallback_candidates=[])
+            conn.execute("""UPDATE campaign SET source_key=NULL,payload=?,dispatch_generation=dispatch_generation+1
+                            WHERE id=?""", (json.dumps(data), job["id"]))
+            transition(conn, job, "product_manager")
+            event(conn, job["id"], "production", "Photo options exhausted. Checking verified long-form episodes.")
+            return True
+        conn.execute("UPDATE campaign SET payload=? WHERE id=?", (json.dumps(data), job["id"]))
+        return False
     beat = data.get("programming_beat") or current_controls(conn)["beat"]
     restart = {"programming_beat": beat, "photo_failures": failures}
-    conn.execute("UPDATE campaign SET beat=?,source_key=NULL,payload=? WHERE id=?",
+    conn.execute("UPDATE campaign SET beat=?,source_key=NULL,payload=?,dispatch_generation=dispatch_generation+1 WHERE id=?",
                  (beat, json.dumps(restart), job["id"]))
     transition(conn, job, "research")
     event(conn, job["id"], "production", "No unused credited photo. Researching a different story for this slot.")
@@ -797,8 +933,8 @@ def follow_pending(conn, job):
             transition(conn, job, "publishing")
     elif state == "waiting_connection":
         if enabled("ENABLE_PUBLISHING") and any(
-            connection_ready(channel) for channel in ("youtube", "instagram")
-            if channel == "instagram" or job["format"] == "vertical"
+            connection_ready(channel) for channel, formats in PUBLISH_FORMATS.items()
+            if job["format"] in formats
         ):
             transition(conn, job, "publishing")
         else:
@@ -898,7 +1034,11 @@ def work(stop):
 def retry(campaign_id):
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        job = conn.execute("SELECT * FROM campaign WHERE id=? AND state='blocked'", (campaign_id,)).fetchone()
+        job = conn.execute("""SELECT * FROM campaign WHERE id=? AND (state='blocked' OR (
+            state='skipped' AND daily_key IS NOT NULL AND json_array_length(payload,'$.photo_failures')>0
+            AND EXISTS (SELECT 1 FROM content WHERE id=campaign.content_id AND state='failed')
+            AND NOT EXISTS (SELECT 1 FROM delivery WHERE content_id=campaign.content_id)
+        ))""", (campaign_id,)).fetchone()
         if not job:
             return False
         if job["stage"] == "publishing" and job["content_id"]:
@@ -908,7 +1048,16 @@ def retry(campaign_id):
                 return False
             conn.execute("DELETE FROM delivery WHERE content_id=? AND state='failed'", (job["content_id"],))
         conn.execute("UPDATE campaign SET dispatch_generation=dispatch_generation+1 WHERE id=?", (campaign_id,))
-        transition(conn, job, job["stage"])
+        if job["state"] == "skipped":
+            if job["format"] == "long-form":
+                data = json.loads(job["payload"])
+                beat = data.get("programming_beat") or current_controls(conn)["beat"]
+                history = {"programming_beat": beat, "photo_failures": data.get("photo_failures", [])}
+                conn.execute("""UPDATE campaign SET format='vertical',beat=?,source_key=NULL,payload=?
+                                WHERE id=?""", (beat, json.dumps(history), campaign_id))
+            transition(conn, job, "research")
+        else:
+            transition(conn, job, job["stage"])
         return True
 
 

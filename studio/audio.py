@@ -33,7 +33,7 @@ def language_code(language):
     return (language or "en").lower().replace("_", "-").split("-")[0]
 
 
-def ensemble(folder, scenes, language):
+def ensemble(folder, scenes, language, timeout=150):
     locale = language_code(language)
     cast = NARRATORS.get(locale)
     if not cast or not scenes or not (MODEL.is_file() and VOICES.is_file()):
@@ -47,7 +47,7 @@ def ensemble(folder, scenes, language):
         result = subprocess.run(
             [sys.executable, "-X", "utf8", "-B", "-m", "studio.audio"],
             input=json.dumps({"output": str(output.resolve()), "scenes": scenes, "language": locale}),
-            cwd=ROOT, env=env, text=True, encoding="utf-8", capture_output=True, timeout=150,
+            cwd=ROOT, env=env, text=True, encoding="utf-8", capture_output=True, timeout=timeout,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if result.returncode:

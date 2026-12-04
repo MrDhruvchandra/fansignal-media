@@ -10,7 +10,7 @@ import httpx
 from .config import MEDIA, enabled, setting
 from .creation import StudioError
 from .editorial_media import credited_caption
-from .models import Approval, Draft
+from .models import Approval, Draft, VIDEO_ASSETS
 
 
 class PublishUncertain(StudioError):
@@ -125,8 +125,18 @@ def final_response(call, platform):
 def youtube(client, record, draft, caption):
     if draft.upload_sound:
         raise StudioError("Add the sound and upload this Short in the YouTube app.")
-    path = MEDIA / record["id"] / "short.mp4"
-    headers = google_headers(client)
+    path = MEDIA / record["id"] / VIDEO_ASSETS[record["format"]]
+    try:
+        headers = google_headers(client)
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code == 400:
+            try:
+                reason = error.response.json().get("error")
+            except (AttributeError, ValueError):
+                reason = None
+            if reason == "invalid_grant":
+                raise StudioError("YouTube authorization expired or was revoked. Reconnect the channel, then retry this upload.") from error
+        raise
     qa = Approval.model_validate_json(record["qa"])
     size = path.stat().st_size
     response = client.post(

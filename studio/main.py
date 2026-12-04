@@ -18,7 +18,7 @@ from .config import MEDIA, PORT, ROOT, cloud_limit, enabled, setting
 from .fresh_media import FreshPhotoUnavailable
 from .creation import StudioError, cloud_ready, create_draft, ffmpeg, render
 from .editorial_media import credited_caption
-from .models import Approval, Draft, Pause, Request, Schedule
+from .models import Approval, Draft, Pause, Request, Schedule, VIDEO_ASSETS, PUBLISH_FORMATS
 from .publishing import (
     YOUTUBE_LIMIT_MESSAGE, YOUTUBE_RESUME_KEY, PublishUncertain, YouTubeUploadLimit,
     connection_ready, deliver, media_signature, pace_youtube_queue, youtube_resume_at,
@@ -26,7 +26,7 @@ from .publishing import (
 from .store import db, initialize, paused, timestamp
 
 LOG = logging.getLogger(__name__)
-FILES = {"post.jpg", "cover.jpg", "short.mp4"}
+FILES = {"post.jpg", "cover.jpg", *VIDEO_ASSETS.values()}
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "testserver"}
 
 
@@ -130,8 +130,8 @@ def run_delivery(record, platform):
         state, error = "uncertain", str(exception)
     except StudioError as exception:
         state, error = "failed", str(exception)
-    except Exception:
-        LOG.error("Unexpected publishing error for %s", platform)
+    except Exception as exception:
+        LOG.error("Unexpected publishing error for %s (%s)", platform, type(exception).__name__)
         state, error = "uncertain", "Check the platform for an upload before trying again."
     with db() as conn:
         now = timestamp()
@@ -220,14 +220,21 @@ def serialize(conn, row):
     result.pop("brief")
     result["deliveries"] = [dict(value) for value in conn.execute(
         "SELECT * FROM delivery WHERE content_id=? ORDER BY platform", (row["id"],))]
-    campaign = conn.execute("SELECT id, state, beat, region, review_reason, series FROM campaign WHERE content_id=?",
+    campaign = conn.execute("SELECT id, state, beat, region, review_reason, series, error FROM campaign WHERE content_id=?",
                             (row["id"],)).fetchone()
     if campaign:
         result["campaign"] = dict(campaign)
+        # A failed render is retained so a replacement can reuse the draft. Show the campaign's outcome.
+        if row["state"] == "failed" and not result["deliveries"]:
+            if campaign["state"] == "skipped":
+                result.update(state="skipped", error=campaign["error"] or row["error"])
+            elif campaign["state"] in {"queued", "awaiting_agent", "ready", "running"}:
+                result.update(state="retrying", error=None)
     if row["state"] in {"review", "approved", "rejected"}:
         base = f"/media/{row['id']}"
-        result["preview"] = f"{base}/cover.jpg" if row["format"] == "vertical" else f"{base}/post.jpg"
-        result["asset"] = f"{base}/short.mp4" if row["format"] == "vertical" else result["preview"]
+        video = VIDEO_ASSETS.get(row["format"])
+        result["preview"] = f"{base}/cover.jpg" if video else f"{base}/post.jpg"
+        result["asset"] = f"{base}/{video}" if video else result["preview"]
         if result["draft"]:
             draft = result["draft"]
             caption = (draft["caption"] + "\n\n" + " ".join(draft["hashtags"])).strip()
@@ -287,7 +294,7 @@ def company_controls(payload: company.Controls):
 @app.post("/api/company/campaigns/{campaign_id}/retry", status_code=202)
 def retry_company_campaign(campaign_id: str):
     if not company.retry(campaign_id):
-        raise HTTPException(409, "Only blocked campaigns with a known delivery result can be retried.")
+        raise HTTPException(409, "Retries require a blocked campaign with a known delivery outcome or an unpublished edition skipped during photo selection.")
     return {"id": campaign_id}
 
 
@@ -338,7 +345,8 @@ def detail(content_id: str):
 @app.put("/api/content/{content_id}", status_code=202)
 def edit(content_id: str, payload: Draft):
     with db() as conn:
-        lookup(conn, content_id)
+        if lookup(conn, content_id)["format"] == "long-form":
+            raise HTTPException(409, "Use the campaign’s Retry action for long-form production.")
         change = conn.execute("""UPDATE content SET state='queued', error=NULL, draft=?, updated_at=?
                                  WHERE id=? AND state IN ('review', 'failed')""",
                               (payload.model_dump_json(), timestamp(), content_id))
@@ -403,8 +411,8 @@ def schedule(content_id: str, payload: Schedule):
         now = timestamp()
         resume = youtube_resume_at(conn, now)
         for platform in platforms:
-            if platform == "youtube" and record["format"] != "vertical":
-                raise HTTPException(422, "YouTube requires the vertical video format.")
+            if record["format"] not in PUBLISH_FORMATS[platform]:
+                raise HTTPException(422, f"{platform.title()} does not support this studio format.")
             if not enabled("ENABLE_PUBLISHING") or not connection_ready(platform):
                 raise HTTPException(409, f"Enable publishing and configure {platform.title()} first.")
             hold = resume if platform == "youtube" else None

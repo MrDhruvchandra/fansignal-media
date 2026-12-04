@@ -87,11 +87,13 @@ select { appearance: none; padding-right: 32px; background-image: linear-gradien
 .chip { color: #ccd6e6; background: #263142; border: 1px solid #3a4860; border-radius: 30px; padding: 3px 9px; font-size: .8rem; white-space: nowrap; }
 .chip[data-state="approved"], .chip[data-state="published"] { color: var(--green); }
 .chip[data-state="review"], .chip[data-state="scheduled"] { color: #ffbf9f; }
-.chip[data-state="failed"], .chip[data-state="uncertain"] { color: #ff9b9b; }
+.chip[data-state="failed"], .chip[data-state="render_failed"], .chip[data-state="upload_failed"],
+.chip[data-state="uncertain"] { color: #ff9b9b; }
 .preview-stage { min-height: 318px; display: grid; place-items: center; padding: 18px; border: 1px solid #2d3a4d; border-radius: 10px; background: radial-gradient(ellipse at 50% 48%, #28354a 0%, #191f2d 50%, #111822 100%); }
 .empty-frame { display: grid; place-items: center; width: 151px; height: 267px; border-radius: 12px; color: #b0bdd0; border: 1px dashed #53637b; background: #101723; text-align: center; padding: 12px; font-size: .85rem; }
 .empty-frame span { display: block; font-size: 1.5rem; color: var(--accent); }
 .preview-stage video, .preview-stage img { height: auto; width: 100%; max-width: 230px; max-height: 360px; object-fit: contain; border-radius: 7px; }
+.preview-stage video.landscape { max-width: 100%; }
 .preview-body { display: grid; gap: 12px; margin-top: 15px; overflow-wrap: anywhere; }
 .preview-body p, .preview-body li { font-size: .9rem; }
 .caption { white-space: pre-wrap; }

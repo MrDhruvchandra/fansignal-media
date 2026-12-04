@@ -39,6 +39,8 @@ Use `.venv/bin/python` in place of the Windows Python path on macOS or Linux and
 
 On Windows, runtime state is stored in `%LOCALAPPDATA%/AgenticContentStudio` by default. Set `STUDIO_DATA` to change the location. Run one studio server for each data directory. Keep both services running and the machine awake for scheduled work. Overdue deliveries resume when both services are available again.
 
+In **Studio → Scheduled programming**, enable **Use verified long-form when no Short is eligible** to let a scheduled Shorts slot fall back to a verified archive episode on YouTube. The fallback uses the same campaign and editorial checks, then publishes through the existing YouTube queue. It requires unused credited photos and full local ensemble narration. When the archive catalog has no unused episode, FanSignal records a skip and checks again in the next scheduled slot.
+
 ### Chat and tasks in local Paperclip
 
 When Paperclip and FanSignal run on the same machine, enable the local Process adapter after provisioning the company and starting the studio.

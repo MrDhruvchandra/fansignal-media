@@ -5,7 +5,8 @@ const titles = {studio: "Company", markets: "Market research", approvals: "Appro
   library: "Post library", analytics: "Analytics", connections: "Connections", business: "Revenue planner"};
 const states = {queued: "Queued", generating: "Generating", company_rendering: "Rendering", review: "Needs approval",
   approved: "Approved", scheduled: "Scheduled", publishing: "Publishing", published: "Published", failed: "Failed",
-  uncertain: "Check platform", cancelled: "Cancelled", awaiting_agent: "Awaiting agent", ready: "Agent accepted",
+  render_failed: "Render failed", upload_failed: "Upload failed", partially_published: "Partially published",
+  retrying: "Retrying draft", uncertain: "Check platform", cancelled: "Cancelled", awaiting_agent: "Awaiting agent", ready: "Agent accepted",
   rejected: "Declined",
   running: "In progress", waiting_approval: "Needs approval", waiting_connection: "Connect channels", skipped: "Skipped",
   waiting_delivery: "Delivery queued", complete: "Complete", blocked: "Blocked"};
@@ -78,9 +79,11 @@ function displayState(draft) {
   if (draft.deliveries.some(delivery => delivery.state === "uncertain")) return "uncertain";
   if (draft.deliveries.some(delivery => delivery.state === "publishing")) return "publishing";
   if (draft.deliveries.some(delivery => delivery.state === "scheduled")) return "scheduled";
-  if (draft.deliveries.some(delivery => delivery.state === "failed")) return "failed";
-  if (draft.deliveries.some(delivery => delivery.state === "published")) return "published";
-  return draft.state;
+  const published = draft.deliveries.some(delivery => delivery.state === "published");
+  if (draft.deliveries.some(delivery => delivery.state === "failed")) return published ? "partially_published" : "upload_failed";
+  if (published) return "published";
+  if (draft.deliveries.length && draft.deliveries.every(delivery => delivery.state === "cancelled")) return "cancelled";
+  return draft.state === "failed" ? "render_failed" : draft.state;
 }
 
 function draftList(items, empty) {
@@ -89,7 +92,7 @@ function draftList(items, empty) {
     '<button type="button" class="draft-row" data-draft="' + escape(draft.id) + '"><span><strong>' +
     escape(draft.draft?.title || draft.topic) + '</strong><small>' + escape(draft.brand) + ' · ' +
     (draft.campaign?.series === "pop-history" ? "Pop History in 30 Seconds" :
-      draft.format === "post" ? "Instagram post" : "Short / Reel") +
+      draft.format === "post" ? "Instagram post" : draft.format === "long-form" ? "YouTube long-form" : "Short / Reel") +
     (draft.campaign ? " · " + escape(studio.company.markets[draft.campaign.region] || "") : "") + '</small></span>' +
     badge(displayState(draft)) + '</button>').join("") + '</div>';
 }
@@ -105,12 +108,14 @@ function showDraft(draft) {
   let message = "Your media appears here";
   if (draft?.state === "queued") message = "Waiting for the worker";
   if (["generating", "company_rendering"].includes(draft?.state)) message = "Generating media…";
-  if (draft?.state === "failed") message = "Render unavailable";
+  if (state === "render_failed") message = "Render unavailable";
+  if (state === "skipped") message = "Edition skipped";
+  if (state === "retrying") message = "Preparing another draft…";
   let stage = '<div class="empty-frame"><div><span aria-hidden="true">◇</span>' + escape(message) + '</div></div>';
   if (draft?.asset) {
     stage = draft.format === "post"
       ? '<img alt="Generated Instagram post" src="' + escape(draft.preview) + '">'
-      : '<video controls preload="none" poster="' + escape(draft.preview) + '" src="' + escape(draft.asset) + '"></video>';
+      : '<video class="' + (draft.format === "long-form" ? 'landscape' : '') + '" controls preload="none" poster="' + escape(draft.preview) + '" src="' + escape(draft.asset) + '"></video>';
   }
   $("#preview").innerHTML = '<div class="preview-detail"><div class="preview-stage">' + stage + '</div>' +
     (draft ? draftBody(draft) : "") + '</div>';
@@ -156,7 +161,7 @@ function deliveryForms(draft) {
   }
   const eligible = Object.keys(platforms).filter(platform =>
     studio?.publishing_enabled && studio.connections[platform] &&
-    (platform !== "youtube" || draft.format === "vertical") &&
+    (platform === "youtube" ? draft.format !== "post" : draft.format !== "long-form") &&
     !draft.deliveries.some(delivery => delivery.platform === platform &&
       ["published", "publishing", "uncertain"].includes(delivery.state)));
   if (!eligible.length) return rows + (rows ? "" : '<p class="muted">Configure publishing under <a class="quiet" href="#connections">Connections</a>.</p>');
@@ -176,13 +181,13 @@ function draftBody(draft) {
     '<small>' + escape(draft.brand) + (draft.model ? " · " + escape(draft.model) : "") + '</small>' +
     (copy?.upload_sound ? '<p class="outline"><strong>Add sound in the YouTube app</strong><br>' +
       escape(copy.upload_sound) + '</p>' : "") +
-    (draft.error ? '<p class="danger">' + escape(draft.error) + '</p>' +
+    (draft.error ? (draft.state === "skipped" ? '<p class="muted">' : '<p class="danger">') + escape(draft.error) + '</p>' +
       (draft.campaign ? "" : '<button class="secondary" type="button" data-retry>Retry generation</button>') : "") +
     (draft.state === "review" && draft.campaign?.review_reason ? '<p class="outline">' + escape(draft.campaign.review_reason) + '</p>' : "") +
     (copy && draft.asset ? '<details class="outline"><summary>Caption and sources</summary><p class="caption">' +
     escape(draft.publish_caption || (copy.caption + "\n\n" + copy.hashtags.join(" "))) + '</p>' + (draft.sources.length ? '<ul>' +
     draft.sources.map(url => '<li><a href="' + escape(url) + '" target="_blank" rel="noopener">' + escape(url) + '</a></li>').join("") + '</ul>' : "") + '</details>' : "") +
-    (copy && ["review", "failed"].includes(draft.state) ? editingForm(copy, draft.format === "vertical") : "") +
+    (copy && draft.format !== "long-form" && ["review", "failed"].includes(draft.state) ? editingForm(copy, draft.format === "vertical") : "") +
     (draft.state === "review" ? approvalForm(draft) : "") +
     (draft.state === "approved" ? deliveryForms(draft) : "") + '</div>';
 }
@@ -241,6 +246,7 @@ function renderCompany() {
   if (settings !== controlsKey) {
     controlsKey = settings;
     controlsForm.elements.daily.checked = company.controls.daily;
+    controlsForm.elements.long_form_fallback.checked = company.controls.long_form_fallback;
     controlsForm.elements.beat.value = company.controls.beat;
     controlsForm.elements.format.value = company.controls.format;
   }
@@ -271,7 +277,8 @@ function renderCompany() {
   companyKey = signature;
   $("#campaigns").innerHTML = company.campaigns.length ? '<div class="draft-list">' + company.campaigns.slice(0, 18).map(job =>
     '<article class="outline campaign-row"><div class="preview-line"><strong>' +
-    escape(job.prompt || (company.beats[job.beat] || (job.daily_key ? "Scheduled" : "Requested")) + " edition") + '</strong>' + badge(job.state) +
+    escape(job.prompt || (job.format === "long-form" ? "Long-form fallback" :
+      (company.beats[job.beat] || (job.daily_key ? "Scheduled" : "Requested")) + " edition")) + '</strong>' + badge(job.state) +
     '</div><small>' + escape(company.agents[job.stage]) +
     (company.markets[job.region] ? " · " + escape(company.markets[job.region]) : "") +
     (job.issue_label ? " · " + escape(job.issue_label) : "") + '</small>' +
@@ -408,6 +415,7 @@ controlsForm.addEventListener("submit", event => {
   event.preventDefault();
   const data = Object.fromEntries(new FormData(controlsForm));
   data.daily = controlsForm.elements.daily.checked;
+  data.long_form_fallback = controlsForm.elements.long_form_fallback.checked;
   action(event.submitter, async () => {
     await api("/api/company/controls", data, "PUT");
     notice("Scheduled programming settings saved.");

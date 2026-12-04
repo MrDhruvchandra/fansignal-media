@@ -1,14 +1,18 @@
 import os
+import sqlite3
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from studio import creation, main, store
+from studio import creation, main, publishing, store
+from studio.models import Draft
 
 
 EXAMPLE = {
@@ -19,6 +23,43 @@ EXAMPLE = {
     "sources": ["https://example.org/reference"],
 }
 APPROVAL = {"facts": True, "original": True, "rights": True}
+
+
+class YouTubePublishingTests(unittest.TestCase):
+    def test_youtube_upload_uses_the_correct_file_from_a_database_row(self):
+        draft = Draft(title="Archive story", caption="A verified archive story.", scenes=["Chapter one"], hashtags=[])
+        with tempfile.TemporaryDirectory() as tmp, sqlite3.connect(":memory:") as conn:
+            folder = Path(tmp) / "draft"
+            folder.mkdir()
+            conn.row_factory = sqlite3.Row
+            for format_name, filename in (("vertical", "short.mp4"), ("long-form", "long.mp4")):
+                with self.subTest(format=format_name):
+                    video = filename.encode()
+                    (folder / filename).write_bytes(video)
+                    record = conn.execute("SELECT 'draft' AS id, ? AS format, ? AS qa",
+                                          (format_name, '{"facts":true,"rights":true,"original":true}')).fetchone()
+
+                    def request(call):
+                        if call.method == "POST":
+                            self.assertEqual(int(call.headers["X-Upload-Content-Length"]), len(video))
+                            return httpx.Response(200, headers={"Location": "https://www.googleapis.com/upload/mock"})
+                        self.assertEqual(call.method, "PUT")
+                        self.assertEqual(call.read(), video)
+                        return httpx.Response(200, json={"id": "uploaded"})
+
+                    with patch.object(publishing, "MEDIA", Path(tmp)), \
+                            patch.object(publishing, "google_headers", return_value={}), \
+                            httpx.Client(transport=httpx.MockTransport(request)) as client:
+                        self.assertEqual(publishing.youtube(client, record, draft, draft.caption), "uploaded")
+
+    def test_revoked_refresh_token_reports_reconnection_before_upload(self):
+        def oauth(request):
+            self.assertEqual(request.url.host, "oauth2.googleapis.com")
+            return httpx.Response(400, json={"error": "invalid_grant"})
+
+        with httpx.Client(transport=httpx.MockTransport(oauth)) as client:
+            with self.assertRaisesRegex(creation.StudioError, "Reconnect the channel"):
+                publishing.youtube(client, {"id": "draft", "format": "vertical"}, SimpleNamespace(upload_sound=None), "")
 
 
 class StudioTests(unittest.TestCase):

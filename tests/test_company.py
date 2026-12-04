@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -118,6 +119,17 @@ class CompanyTests(unittest.TestCase):
         roles = [call.args[1]["stage"] for call in self.assignment.call_args_list]
         self.assertEqual(roles, list(company.STAGES)[:-1])
 
+    def test_custom_fact_roundup_recovers_without_model_and_requires_approval(self):
+        with store.db() as conn:
+            identity = company.insert_campaign(conn, company.Campaign(prompt="create top 3 fact anout mj"))
+            job = conn.execute("SELECT * FROM campaign WHERE id=?", (identity,)).fetchone()
+        data = {"source": None, "market": "US", "language": "en"}
+        self.assertIn("3 verified facts", company.writer(job, data))
+        self.assertEqual(data["source"]["subject"], "Michael Jackson")
+        self.assertEqual(len(set(data["draft"]["scenes"])), 3)
+        self.assertTrue(data["source_urls"])
+        self.assertTrue(data["flags"])
+
     def test_campaign_retry_uses_a_new_assignment_key_for_the_same_stage(self):
         with store.db() as conn:
             identity = company.insert_campaign(conn, company.Campaign())
@@ -212,6 +224,42 @@ class CompanyTests(unittest.TestCase):
         self.assertEqual(draft["deliveries"], [])
         self.assertTrue(draft["sources"])
 
+    def test_archive_reuses_a_reference_page_for_a_different_fact(self):
+        shared_url = "https://example.org/artist-history"
+        fact = {"id": "first", "subject": "BLACKPINK", "kind": "History", "url": shared_url,
+                "en": "Their debut was in 2016.", "fr": "Le groupe a débuté en 2016."}
+        different = {**fact, "id": "second", "en": "They received honorary MBEs in 2023.",
+                     "fr": "Le groupe a reçu des titres de MBE honoraires en 2023."}
+        news = {**different, "id": "video", "kind": "Official update"}
+        draft = {"scenes": [fact["en"]]}
+        now = store.timestamp()
+        with store.db() as conn:
+            conn.execute("""INSERT INTO content (id,brand,topic,format,provider,brief,sources,state,created_at,updated_at,draft)
+                VALUES ('previous','Studio','Previous','vertical','company','Previous',?,'approved',?,?,?)""",
+                (json.dumps([shared_url]), now, now, json.dumps(draft)))
+            found, _ = company.scheduled_story_candidates(conn, {"id": "new", "format": "vertical"},
+                                                            [fact, different, news], [])
+        self.assertEqual(found, [different])
+
+    def test_recent_photo_failure_is_shared_and_expires(self):
+        candidates = [{"id": subject, "subject": subject, "kind": "Official update", "url": f"https://example.org/{index}"}
+                      for index, subject in enumerate(("Robert Downey Jr", "BLACKPINK"))]
+        with store.db() as conn:
+            previous = company.insert_campaign(conn, company.Campaign(), "2026-11-27T09:30:00+00:00")
+            next_job = {"id": "new", "format": "vertical"}
+            entry = {"subject": "Robert Downey Jr"}
+            conn.execute("UPDATE campaign SET state='skipped',payload=? WHERE id=?",
+                         (json.dumps({"photo_failures": [entry]}), previous))
+            selected, blocked = company.scheduled_story_candidates(conn, next_job, candidates, [])
+            self.assertEqual(selected, candidates[1:])
+            self.assertEqual(blocked, {"Robert Downey Jr"})
+            entry["at"] = company.after(-company.PHOTO_SUBJECT_COOLDOWN.total_seconds() - 60)
+            conn.execute("UPDATE campaign SET payload=? WHERE id=?",
+                         (json.dumps({"photo_failures": [entry]}), previous))
+            selected, blocked = company.scheduled_story_candidates(conn, next_job, candidates, [])
+            self.assertEqual(selected, candidates)
+            self.assertEqual(blocked, set())
+
     def test_scheduled_short_replaces_story_when_fresh_photos_are_unavailable(self):
         with store.db() as conn:
             identity = company.insert_campaign(conn, company.Campaign(region="FR", beat="celebrity"),
@@ -265,7 +313,71 @@ class CompanyTests(unittest.TestCase):
             job = self.advance(identity, "skipped", ticks=45)
         self.assertEqual(render.call_count, 3)
         self.assertIn("after trying alternate stories", job["error"])
-        self.assertEqual(self.client.get(f"/api/content/{identity}").json()["deliveries"], [])
+        draft = self.client.get(f"/api/content/{identity}").json()
+        self.assertEqual(draft["state"], "skipped")
+        self.assertEqual(draft["error"], job["error"])
+        self.assertEqual(draft["deliveries"], [])
+        library = self.client.get("/api/studio").json()["content"]
+        self.assertEqual(next(item for item in library if item["id"] == identity)["state"], "skipped")
+
+        self.assertTrue(company.retry(identity))
+        with store.db() as conn:
+            row = conn.execute("SELECT stage,payload FROM campaign WHERE id=?", (identity,)).fetchone()
+        self.assertEqual(row["stage"], "research")
+        self.assertEqual(len(json.loads(row["payload"])["photo_failures"]), 3)
+        retrying = self.client.get(f"/api/content/{identity}").json()
+        self.assertEqual(retrying["state"], "retrying")
+        self.assertIsNone(retrying["error"])
+
+    def test_long_form_fallback_reuses_the_scheduled_slot_after_a_photo_failure(self):
+        company.set_controls(company.Controls(daily=False, long_form_fallback=True))
+        with store.db() as conn:
+            identity = company.insert_campaign(conn, company.Campaign(region="FR", beat="celebrity"),
+                                               "2026-11-27T11:30:00+00:00")
+        story = next(item for item in evidence_library() if item["id"] == "mj-bad-five-number-ones")
+        formats = []
+
+        def render(record, _draft):
+            formats.append(record["format"])
+            if record["format"] == "vertical":
+                raise company.FreshPhotoUnavailable("No usable image.")
+            self.assertEqual(record["voice_language"], "fr")
+            self.assertGreater(sum(len(scene.split()) for scene in record["narration_scenes"]), 500)
+            folder = company.MEDIA / record["id"]
+            folder.mkdir(exist_ok=True)
+            (folder / "long.mp4").write_bytes(bytes(2048))
+            return True
+
+        with patch.object(company, "gather", return_value=([story], [], [])), \
+                patch.object(company, "render", side_effect=render), \
+                patch.object(company, "media_credits", return_value=["Photo: New licensed photo"]):
+            job = self.advance(identity, "waiting_connection", ticks=45)
+        self.assertEqual(formats, ["vertical", "long-form"])
+        self.assertEqual(job["content_id"], identity)
+        self.assertEqual(job["format"], "long-form")
+        self.assertEqual(job["daily_key"], "2026-11-27T11:30:00+00:00")
+
+        with store.db() as conn:
+            job = dict(conn.execute("SELECT * FROM campaign WHERE id=?", (identity,)).fetchone())
+        with patch.object(company, "enabled", return_value=True), patch.object(company, "connection_ready", return_value=True):
+            self.assertEqual(company.publishing(job, json.loads(job["payload"])), "Delivery queued for Youtube.")
+        draft = self.client.get(f"/api/content/{identity}").json()
+        self.assertEqual(draft["asset"], f"/media/{identity}/long.mp4")
+        self.assertEqual(draft["state"], "approved")
+        self.assertEqual([row["platform"] for row in draft["deliveries"]], ["youtube"])
+
+    def test_verified_long_form_is_not_repeated_after_the_catalog_is_used(self):
+        company.set_controls(company.Controls(daily=False, long_form_fallback=True))
+        with store.db() as conn:
+            for index, key in enumerate(company.long_form.EPISODES):
+                previous = company.insert_campaign(conn, company.Campaign(), f"2026-11-27T0{index}:00:00+00:00")
+                conn.execute("UPDATE campaign SET format='long-form',state='complete',source_key=? WHERE id=?",
+                             (key, previous))
+            identity = company.insert_campaign(conn, company.Campaign(), "2026-11-27T11:30:00+00:00")
+        with patch.object(company, "gather", return_value=([], [], [])):
+            job = self.advance(identity, "skipped")
+        self.assertIn("No eligible Short or unused verified long-form", job["error"])
+        self.assertIsNone(job["content_id"])
 
     def test_automatic_edition_skips_old_and_future_stories(self):
         self.assertEqual(self.client.post("/api/company/campaigns", json={
