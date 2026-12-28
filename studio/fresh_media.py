@@ -77,6 +77,9 @@ def commons_candidates(subject, client):
         "Carlos Sainz": [f"Carlos Sainz, Jr. in {year}" for year in range(2026, 2017, -1)],
         "Charles Leclerc": [f"Charles Leclerc in {year}" for year in range(2026, 2017, -1)],
         "Elton John": [f"Elton John in {year}" for year in range(2026, 1999, -1)],
+        **{name: [f"{name} in {year}" for year in range(2026, 1999, -1)]
+           for name in ("Jenson Button", "George Russell", "Fernando Alonso", "Felipe Massa",
+                        "David Coulthard", "Daniel Ricciardo", "Ella Fitzgerald", "Robert Downey Jr.")},
     }
     for category in categories.get(subject, []):
         try:
