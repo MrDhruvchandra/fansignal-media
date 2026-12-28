@@ -700,7 +700,7 @@ def production(job, data):
                    "series": job["series"]})
     source = data.get("source") or {}
     record.update({"subject": photo_subject(source),
-                   "require_fresh": job["daily_key"] is not None})
+                   "require_fresh": job["daily_key"] is not None or job["format"] in VIDEO_ASSETS})
     if job["format"] == "long-form":
         record["narration_scenes"] = data["narration_scenes"]
         render(record, draft)
