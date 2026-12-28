@@ -9,7 +9,7 @@ import httpx
 
 from .config import MEDIA, enabled, setting
 from .creation import StudioError
-from .editorial_media import credited_caption
+from .editorial_media import credited_caption, media_credits
 from .models import Approval, Draft, VIDEO_ASSETS
 
 
@@ -199,9 +199,15 @@ def instagram(client, record, caption):
     ), "Instagram")
 
 
+def has_editorial_visual(content_id):
+    return any(credit.startswith(("Photo:", "Photos:", "Video:")) for credit in media_credits(content_id))
+
+
 def deliver(record, platform):
     if not enabled("ENABLE_PUBLISHING") or not connection_ready(platform):
         raise StudioError("Publishing is disabled or this connection needs configuration.")
+    if record["format"] in VIDEO_ASSETS and not has_editorial_visual(record["id"]):
+        raise StudioError("Video needs a credited photo or licensed video clip before publishing.")
     draft = Draft.model_validate_json(record["draft"])
     if draft.upload_sound:
         raise StudioError("This video needs its sound added in the platform's upload editor.")

@@ -30,6 +30,12 @@ SUBJECTS = {
     "Ray Charles": "Q544387",
     "Steven Spielberg": "Q8877",
     "Tom Cruise": "Q37079",
+    "Cristiano Ronaldo": "Q11571",
+    "Lionel Messi": "Q615",
+    "Serena Williams": "Q11459",
+    "Lewis Hamilton": "Q9673",
+    "Max Verstappen": "Q2239218",
+    "Fernando Alonso": "Q10514",
 }
 LICENSE = re.compile(r"https://creativecommons\.org/(?:licenses/by/(?:2\.0|2\.5|3\.0|4\.0)|publicdomain/zero/1\.0)/?")
 IMAGE_HOSTS = {"upload.wikimedia.org", "thumb.wikimedia.org"}
@@ -56,10 +62,51 @@ def name_words(value):
     return " ".join(re.findall(r"[^\W_]+", value.casefold()))
 
 
+def searchable_subject(subject):
+    """Allow a specific subject to be searched even when it has no preset QID."""
+    return (isinstance(subject, str) and 2 <= len(subject.strip()) <= 80
+            and bool(re.fullmatch(r"[\w .’'-]+", subject, re.UNICODE))
+            and bool(name_words(subject)))
+
+
 def commons_candidates(subject, client):
+    if not searchable_subject(subject):
+        return
+    # Category enumeration remains available when Commons text search is overloaded.
+    categories = {
+        "Carlos Sainz": [f"Carlos Sainz, Jr. in {year}" for year in range(2026, 2017, -1)],
+        "Charles Leclerc": [f"Charles Leclerc in {year}" for year in range(2026, 2017, -1)],
+        "Elton John": [f"Elton John in {year}" for year in range(2026, 1999, -1)],
+        **{name: [f"{name} in {year}" for year in range(2026, 1999, -1)]
+           for name in ("Jenson Button", "George Russell", "Fernando Alonso", "Felipe Massa",
+                        "David Coulthard", "Daniel Ricciardo", "Ella Fitzgerald", "Robert Downey Jr.")},
+    }
+    for category in categories.get(subject, []):
+        try:
+            response = client.get(COMMONS_API, params={
+                "action": "query", "generator": "categorymembers", "gcmtitle": "Category:" + category,
+                "gcmtype": "file", "gcmlimit": 50, "prop": "imageinfo", "iiprop": "url|extmetadata|mime|size",
+                "iiextmetadatafilter": "Artist|LicenseUrl|DateTimeOriginal|ImageDescription",
+                "iiurlwidth": 960, "format": "json", "formatversion": 2,
+            })
+            response.raise_for_status()
+            for page in response.json().get("query", {}).get("pages", []):
+                info = (page.get("imageinfo") or [{}])[0]
+                description = text_value(info.get("extmetadata", {}), "ImageDescription")
+                title = page.get("title", "")
+                words = name_words(subject)
+                if words not in name_words(title + " " + description):
+                    continue
+                photo = commons_photo(page, "")
+                if photo:
+                    yield photo
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            continue
+    query = (f"haswbstatement:P180={SUBJECTS[subject]}" if subject in SUBJECTS
+             else f'"{subject.strip()}"')
     params = {
         "action": "query", "generator": "search",
-        "gsrsearch": f"haswbstatement:P180={SUBJECTS[subject]} filetype:bitmap",
+        "gsrsearch": f"{query} filetype:bitmap",
         "gsrnamespace": 6, "gsrlimit": 36, "prop": "imageinfo", "iiprop": "url|extmetadata|mime|size",
         "iiextmetadatafilter": "Artist|LicenseUrl|DateTimeOriginal",
         "iiurlwidth": 960, "format": "json", "formatversion": 2,
@@ -213,7 +260,7 @@ def attempt_selection(folder, subject, curated, previous_credits, previous_diges
         consider(photo)
         if len(chosen) >= count:
             break
-    if subject not in SUBJECTS or len(chosen) >= count:
+    if not searchable_subject(subject) or len(chosen) >= count:
         return chosen
 
     cache = folder.parent.parent / "editorial-assets" / "commons"
@@ -235,4 +282,5 @@ def attempt_selection(folder, subject, curated, previous_credits, previous_diges
         except (httpx.HTTPError, KeyError, ValueError, TypeError, IndexError) as error:
             LOG.warning("Wikimedia Commons photo search interrupted for %s (%s).", subject, type(error).__name__)
     return chosen
+
 

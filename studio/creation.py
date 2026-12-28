@@ -337,7 +337,7 @@ def render(record, draft):
     if not binary:
         raise StudioError("FFmpeg is required to render videos.")
     long_form = record["format"] == "long-form"
-    count = 6 if long_form else min(4, len(draft.scenes))
+    count = 6 if long_form else min(4, max(1, int(record.get("photo_count", 4))), len(draft.scenes))
     with fresh_media.select_photos(folder, draft.title, record.get("subject"), count,
                                   require_fresh=long_form or record.get("require_fresh", False),
                                   minimum=4 if long_form else 1) as photos:
